@@ -21,6 +21,8 @@ Bez GitHuba, terminala i instalowania programów. `npm run paczka` tworzy zawart
 3. W ustawieniach projektu dodaj Binding typu D1 o nazwie `DB`.
 4. Wgraj ten sam ZIP drugi raz, żeby podpięcie bazy zaczęło działać.
 
+Zamiast kodu startowego można od razu ustalić hasło konta `admin`: `ADMIN_PASSWORD=... npm run paczka`. W pliku jest tylko jego skrót. Taka paczka ustawia też nowe hasło, jeśli konto już istnieje, więc przydaje się po utracie dostępu.
+
 Aktualizacja to wgranie nowego ZIP-a. Dane są w bazie D1, więc zostają. Region danych wybiera się przy tworzeniu bazy.
 
 ### Inne sposoby

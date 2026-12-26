@@ -10,6 +10,22 @@ export async function prepare(raw) {
   await raw.batch([['INSERT OR IGNORE INTO settings VALUES (?, ?)', ['salt_secret', newToken()]], ['INSERT OR IGNORE INTO settings VALUES (?, ?)', ['version', '1']]]);
 }
 
+// Konto administratora z hasłem ustalonym przy budowaniu paczki (tylko skrót).
+// Każda paczka ustawia je raz, także gdy konto admin już istnieje, więc nowa paczka
+// służy też do odzyskania dostępu. Późniejszej zmiany hasła w panelu nie cofa.
+export async function presetAdmin(raw, stored, date) {
+  if ((await raw.get(`SELECT value FROM settings WHERE key = 'package_admin'`))?.value === stored) return;
+  const now = Date.now();
+  await raw.batch([
+    [`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES ('admin','Administrator','admin',?,?,0,?)
+      ON CONFLICT (login) DO UPDATE SET pass_hash = excluded.pass_hash, role = 'admin', must_change = 0, blocked_at = NULL, blocked_reason = NULL`, [date, stored, now]],
+    [`DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = 'admin')`, []],
+    [`DELETE FROM logins WHERE login = 'admin' AND result IN ('wrong','throttled')`, []],
+    [`INSERT INTO audit (at,target_id,action) SELECT ?, id, 'Hasło administratora ustawione z paczki' FROM users WHERE login = 'admin'`, [now]],
+    [`INSERT INTO settings VALUES ('package_admin', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [stored]],
+  ]);
+}
+
 // Dostęp do bazy na czas jednego żądania. W tx() zapisy czekają do końca i trafiają
 // do bazy razem, tylko jeśli nikt w międzyczasie niczego nie zmienił. W przeciwnym
 // razie całość liczy się od nowa. Odczyty w tx() nie widzą własnych zapisów.

@@ -1,9 +1,14 @@
 // Paczka wrzucana ręcznie w panelu Cloudflare Pages: baza D1 podpięta jako DB.
 import { respond } from './cloudflare.js';
 import { d1 } from './db-cloudflare.js';
-import { prepare } from './session.js';
+import { prepare, presetAdmin } from './session.js';
+import { today } from './time.js';
 
 let ready = null;
+const start = async raw => {
+  await prepare(raw);
+  if (PACKAGE_ADMIN) await presetAdmin(raw, PACKAGE_ADMIN, today());
+};
 
 export default {
   async fetch(request, env) {
@@ -11,7 +16,7 @@ export default {
     if (pathname.startsWith('/api/')) {
       if (!env.DB) return problem('Strona nie ma jeszcze bazy danych. W panelu Cloudflare otwórz projekt, potem Settings, Bindings, Add, D1 database. Wpisz nazwę DB i wybierz bazę, a potem wgraj paczkę jeszcze raz.');
       const raw = d1(env.DB);
-      try { await (ready ??= prepare(raw)); } catch (e) {
+      try { await (ready ??= start(raw)); } catch (e) {
         ready = null;
         console.error(e);
         return problem('Baza danych nie odpowiada. Odczekaj chwilę i odśwież stronę.');
