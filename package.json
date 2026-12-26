@@ -1,0 +1,13 @@
+{
+  "name": "karta-godzin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Raportowanie godzin pracy z panelem administracyjnym",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server/index.js",
+    "demo": "node scripts/demo.js",
+    "test": "node --test test/*.test.js"
+  }
+}
