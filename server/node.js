@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { openDb } from './db-node.js';
 import { setZone } from './time.js';
+import { newToken } from './auth.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
@@ -22,10 +23,10 @@ function loadStatic() {
 // Te same nagłówki bezpieczeństwa, których Cloudflare używa z pliku _headers.
 const SECURITY = [...readFileSync(PUBLIC + '_headers', 'utf8').matchAll(/^ +([\w-]+): (.+)$/gm)].map(m => [m[1], m[2].trim()]);
 
-export async function createServer({ dbFile, trustProxy = false, secureCookie = false, timeZone, ...options }) {
+export async function createServer({ dbFile, setupCode = newToken().slice(0, 16), trustProxy = false, secureCookie = false, timeZone, ...options }) {
   setZone(timeZone);
   const db = openDb(dbFile), files = loadStatic();
-  const app = await createApp({ db, generateAdmin: true, ...options });
+  const app = await createApp({ db, setupCode, ...options });
   const timer = setInterval(app.cleanup, 3_600_000);
   timer.unref();
 
@@ -52,5 +53,5 @@ export async function createServer({ dbFile, trustProxy = false, secureCookie = 
     if (!res.headersSent) res.writeHead(400);
     res.end();
   }));
-  return { server, db, firstAdmin: app.firstAdmin, close() { clearInterval(timer); server.close(); db.close(); } };
+  return { server, db, setupCode: app.needsSetup ? setupCode : null, close() { clearInterval(timer); server.close(); db.close(); } };
 }

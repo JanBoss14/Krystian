@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from '../server/node.js';
 import * as T from '../server/time.js';
-import { hashPassword } from '../server/auth.js';
+import { storeKey } from '../server/auth.js';
+import { deriveKey, newCredentials } from '../public/password.js';
 
-const PASS = 'zielona-herbata-7';
+const PASS = 'zielona-herbata-7', CODE = 'kod-startowy-1';
+const cred = await newCredentials(PASS), WRONG = 'x'.repeat(43);
 
-async function setup(t) {
-  const app = await createServer({ dbFile: ':memory:', adminPassword: 'start-start-1' });
+async function setup(t, seed = true) {
+  const app = await createServer({ dbFile: ':memory:', setupCode: CODE });
   await new Promise(r => app.server.listen(0, r));
   t.after(() => app.close());
   const base = `http://127.0.0.1:${app.server.address().port}`;
@@ -21,10 +23,10 @@ async function setup(t) {
       return { status: r.status, data: r.headers.get('content-type').includes('json') ? JSON.parse(raw) : raw };
     };
   };
-  const hash = await hashPassword(PASS);
-  app.db.run('UPDATE users SET pass_hash = ?, must_change = 0', hash);
+  const hash = storeKey(cred.salt, cred.key);
+  if (seed) app.db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES ('admin','Administrator','admin',?,?,0,0)`, T.today(), hash);
   const add = (login, role = 'pracownik') => Number(app.db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES (?,?,?,'2024-01-01',?,0,0)`, login, login, role, hash).lastInsertRowid);
-  const as = async login => { const c = client(); assert.equal((await c('POST', '/login', { login, password: PASS })).status, 200); return c; };
+  const as = async login => { const c = client(); assert.equal((await c('POST', '/login', { login, key: cred.key })).status, 200); return c; };
   return { app, client, add, as, base };
 }
 const work = (date, start = '08:00', end = '16:00', x = {}) => ({ kind: 'praca', date, start, end, ...x });
@@ -62,12 +64,12 @@ test('blokada natychmiast kończy sesję i uniemożliwia logowanie', async t => 
   assert.equal((await admin('POST', `/admin/users/${id}/block`, { reason: 'Koniec umowy' })).status, 200);
   assert.equal((await anna('GET', '/me')).status, 401);
   const c = client();
-  assert.equal((await c('POST', '/login', { login: 'anna', password: PASS })).status, 403);
-  assert.equal((await c('POST', '/login', { login: 'anna', password: 'zle-haslo-1' })).status, 401, 'blokady nie widać bez hasła');
+  assert.equal((await c('POST', '/login', { login: 'anna', key: cred.key })).status, 403);
+  assert.equal((await c('POST', '/login', { login: 'anna', key: WRONG })).status, 401, 'blokady nie widać bez hasła');
   const log = (await admin('GET', `/admin/logins?user=${id}`)).data;
   assert.deepEqual(log.rows.map(r => r.result), ['wrong', 'blocked', 'ok']);
   await admin('POST', `/admin/users/${id}/unblock`);
-  assert.equal((await c('POST', '/login', { login: 'ANNA', password: PASS })).status, 200);
+  assert.equal((await c('POST', '/login', { login: 'ANNA', key: cred.key })).status, 200);
 });
 
 test('uprawnienia', async t => {
@@ -90,23 +92,43 @@ test('limit prób logowania', async t => {
   const { client, add } = await setup(t);
   add('anna');
   const c = client();
-  const all = await Promise.all(Array.from({ length: 9 }, () => c('POST', '/login', { login: 'anna', password: 'bledne-haslo' })));
+  const all = await Promise.all(Array.from({ length: 9 }, () => c('POST', '/login', { login: 'anna', key: WRONG })));
   assert.equal(all.filter(r => r.status === 401).length, 5);
   assert.equal(all.filter(r => r.status === 429).length, 4);
-  assert.equal((await c('POST', '/login', { login: 'anna', password: PASS })).status, 429);
-  assert.equal((await c('POST', '/login', { login: 'admin', password: PASS })).status, 200, 'inne konto działa');
+  assert.equal((await c('POST', '/login', { login: 'anna', key: cred.key })).status, 429);
+  assert.equal((await c('POST', '/login', { login: 'admin', key: cred.key })).status, 200, 'inne konto działa');
 });
 
 test('nowe konto musi zmienić hasło tymczasowe', async t => {
   const { client, as } = await setup(t);
-  const admin = await as('admin');
-  const u = (await admin('POST', '/admin/users', { login: 'ewa.nowak', name: 'Ewa Nowak', role: 'pracownik', daily_norm: 480, start_date: '2026-01-01' })).data;
+  const admin = await as('admin'), temp = await newCredentials('tymczasowe-1');
+  await admin('POST', '/admin/users', { login: 'ewa.nowak', name: 'Ewa Nowak', role: 'pracownik', daily_norm: 480, start_date: '2026-01-01', ...temp });
   const ewa = client();
-  assert.equal((await ewa('POST', '/login', { login: 'ewa.nowak', password: u.password })).data.must_change, true);
+  const { salt } = (await ewa('GET', '/salt?login=EWA.nowak')).data;
+  assert.equal(salt, temp.salt);
+  assert.equal((await ewa('POST', '/login', { login: 'ewa.nowak', key: await deriveKey('tymczasowe-1', salt) })).data.must_change, true);
   assert.equal((await ewa('GET', '/month/2026-11')).status, 403);
-  assert.equal((await ewa('POST', '/password', { current: u.password, next: 'krotkie' })).status, 400);
-  assert.equal((await ewa('POST', '/password', { current: u.password, next: PASS })).status, 200);
+  assert.equal((await ewa('POST', '/password', { current: WRONG, ...cred })).status, 400);
+  assert.equal((await ewa('POST', '/password', { current: temp.key, salt: 'x', key: cred.key })).status, 400);
+  assert.equal((await ewa('POST', '/password', { current: temp.key, ...cred })).status, 200);
   assert.equal((await ewa('GET', '/month/2026-11')).status, 200);
+});
+
+test('sól nie zdradza, które konta istnieją', async t => {
+  const { client } = await setup(t), c = client(), salt = async l => (await c('GET', `/salt?login=${l}`)).data.salt;
+  assert.equal(await salt('nikt'), await salt('NIKT'));
+  assert.notEqual(await salt('nikt'), await salt('inny'));
+  assert.equal((await salt('nikt')).length, (await salt('admin')).length);
+});
+
+test('pierwsze uruchomienie wymaga kodu i działa tylko raz', async t => {
+  const { client } = await setup(t, false), c = client(), who = { name: 'Szef', company: 'Firma', ...cred };
+  assert.equal((await c('GET', '/info')).data.setup, true);
+  assert.equal((await c('POST', '/setup', { ...who, code: 'zly' })).status, 401);
+  assert.equal((await c('POST', '/setup', { ...who, code: CODE })).status, 200);
+  assert.equal((await c('GET', '/admin/users')).status, 200);
+  assert.equal((await client()('POST', '/setup', { ...who, code: CODE })).status, 409);
+  assert.equal((await c('GET', '/info')).data.setup, false);
 });
 
 test('wpisy: nakładanie, noc, przerwa, odpoczynek, nieobecność', async t => {

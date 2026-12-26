@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import * as T from './time.js';
-import { hashPassword, verifyPassword, newToken, hashToken, tempPassword } from './auth.js';
+import { storeKey, saltOf, verifyKey, sameSecret, fakeSalt, newToken, hashToken } from './auth.js';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const SESSION_IDLE = 12 * HOUR, SESSION_MAX = 7 * DAY;
@@ -24,17 +24,12 @@ const hm = m => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
 
 // Cała logika aplikacji, wspólna dla Node.js i Cloudflare. Adaptery (node.js,
 // worker.js) dostarczają bazę i zamieniają żądania HTTP na wywołania api().
-export async function createApp({ db, adminPassword, generateAdmin = false, loginLogDays = 365 }) {
+export async function createApp({ db, setupCode, loginLogDays = 365 }) {
   const LOGIN_LOG_DAYS = loginLogDays;
-  const dummyHash = await hashPassword(newToken());
-  let firstAdmin = null;
-
   const empty = () => !db.get('SELECT 1 FROM users LIMIT 1');
-  if (empty() && (adminPassword || generateAdmin)) {
-    firstAdmin = adminPassword || tempPassword();
-    db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,created_at) VALUES ('admin','Administrator','admin',?,?,?)`,
-      T.today(), await hashPassword(firstAdmin), Date.now());
-  }
+  db.run(`INSERT OR IGNORE INTO settings VALUES ('salt_secret', ?)`, newToken());
+  const saltSecret = db.get(`SELECT value FROM settings WHERE key = 'salt_secret'`).value;
+  const dummy = storeKey('x', newToken());
 
   const cleanup = () => {
     db.run('DELETE FROM logins WHERE at < ?', Date.now() - LOGIN_LOG_DAYS * DAY);
@@ -50,11 +45,37 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
 
   // ---------- logowanie ----------
 
-  async function login({ body, ip, ua }) {
+  const readKey = k => typeof k === 'string' && /^[\w-]{43}$/.test(k) ? k : fail('Nieprawidłowe dane logowania. Odśwież stronę i spróbuj ponownie.');
+  const readCredentials = ({ salt, key }) => {
+    if (typeof salt !== 'string' || !/^[\w-]{22}$/.test(salt)) fail('Nieprawidłowe dane hasła. Odśwież stronę i spróbuj ponownie.');
+    return storeKey(salt, readKey(key));
+  };
+  function salt({ query }) {
+    const name = (query.get('login') || '').trim().slice(0, 60);
+    const user = db.get('SELECT pass_hash FROM users WHERE login = ?', name);
+    return { salt: user ? saltOf(user.pass_hash) : fakeSalt(saltSecret, name) };
+  }
+
+  // Pierwsze uruchomienie: konto administratora zakłada osoba, która zna kod startowy.
+  function setup({ body, ip, ua }) {
+    if (!empty()) fail('Aplikacja jest już skonfigurowana. Zaloguj się.', 409);
+    if (!setupCode) fail('Brak kodu startowego. Ustaw sekret SETUP_CODE w Cloudflare i spróbuj ponownie.', 503);
+    const log = result => db.run('INSERT INTO logins (at,login,result,ip,ua) VALUES (?,?,?,?,?)', Date.now(), 'kod startowy', result, ip, ua);
+    if (db.get(`SELECT COUNT(*) n FROM logins WHERE login = 'kod startowy' AND at > ?`, Date.now() - THROTTLE).n >= 10) fail('Za dużo nieudanych prób. Spróbuj ponownie za 15 minut.', 429);
+    if (!sameSecret(String(body.code ?? '').trim(), setupCode.trim())) { log('wrong'); fail('Kod startowy się nie zgadza.', 401); }
+    const hash = readCredentials(body), name = need(body.name, 100, 'Imię i nazwisko'), firm = need(body.company, 100, 'Nazwa firmy');
+    return db.tx(() => {
+      const id = Number(db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES ('admin',?,'admin',?,?,0,?)`, name, T.today(), hash, Date.now()).lastInsertRowid);
+      db.run(`UPDATE settings SET value = ? WHERE key = 'company'`, firm);
+      audit(id, id, 'Uruchomiono aplikację');
+      return { ...profile(getUser(id)), cookie: startSession(id, ip, ua) };
+    });
+  }
+
+  function login({ body, ip, ua }) {
     const name = typeof body.login === 'string' ? body.login.trim().slice(0, 60) : '';
-    const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
-    if (!name || !password) fail('Wpisz login i hasło.');
-    if (empty()) fail('Aplikacja czeka na konfigurację: ustaw sekret ADMIN_PASSWORD w Cloudflare.', 503);
+    const key = readKey(body.key);
+    if (!name) fail('Wpisz login i hasło.');
     const user = db.get('SELECT * FROM users WHERE login = ?', name);
     // W polu loginu ludzie czasem wpisują hasło, więc nieznanych wartości nie zapisujemy w całości.
     const shown = user ? user.login : `${name.slice(0, 2)}•••`;
@@ -62,23 +83,21 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
     const lastOk = user ? db.get(`SELECT MAX(at) t FROM logins WHERE user_id = ? AND ip = ? AND result = 'ok'`, user.id, ip).t || 0 : 0;
     const perLogin = db.get(`SELECT COUNT(*) n FROM logins WHERE login = ? AND ip = ? AND at > ? AND result IN ('wrong','unknown')`, shown, ip, Math.max(since, lastOk)).n;
     const perIp = db.get(`SELECT COUNT(*) n FROM logins WHERE ip = ? AND at > ? AND result IN ('wrong','unknown')`, ip, since).n;
-    const log = result => db.run('INSERT INTO logins (at,user_id,login,result,ip,ua) VALUES (?,?,?,?,?,?)', now, user?.id ?? null, shown, result, ip, ua).lastInsertRowid;
+    const log = result => db.run('INSERT INTO logins (at,user_id,login,result,ip,ua) VALUES (?,?,?,?,?,?)', now, user?.id ?? null, shown, result, ip, ua);
     if (perLogin >= TRIES_PER_LOGIN || perIp >= TRIES_PER_IP) {
       log('throttled');
       fail('Za dużo nieudanych prób. Spróbuj ponownie za 15 minut.', 429);
     }
-    // Próbę zapisujemy przed sprawdzeniem hasła, żeby równoległe żądania nie ominęły limitu.
-    const attempt = log(user ? 'wrong' : 'unknown');
-    const good = await verifyPassword(password, user?.pass_hash || dummyHash);
-    if (!user || !good) fail('Login lub hasło się nie zgadza.', 401);
-    const fresh = getUser(user.id);
-    if (fresh.pass_hash !== user.pass_hash) fail('Login lub hasło się nie zgadza.', 401);
-    if (fresh.blocked_at) {
-      db.run(`UPDATE logins SET result = 'blocked' WHERE id = ?`, attempt);
+    if (!verifyKey(key, user?.pass_hash || dummy) || !user) {
+      log(user ? 'wrong' : 'unknown');
+      fail('Login lub hasło się nie zgadza.', 401);
+    }
+    if (user.blocked_at) {
+      log('blocked');
       fail('To konto jest zablokowane. Skontaktuj się z administratorem.', 403);
     }
-    db.run(`UPDATE logins SET result = 'ok' WHERE id = ?`, attempt);
-    return { ...profile(fresh), cookie: startSession(user.id, ip, ua) };
+    log('ok');
+    return { ...profile(user), cookie: startSession(user.id, ip, ua) };
   }
 
   function startSession(userId, ip, ua) {
@@ -97,27 +116,16 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
     return s;
   }
 
-  function checkNewPassword(p, user) {
-    if (typeof p !== 'string' || p.length < 10) fail('Nowe hasło musi mieć co najmniej 10 znaków.');
-    if (p.length > 200) fail('Nowe hasło może mieć najwyżej 200 znaków.');
-    if (p.toLowerCase().includes(user.login.toLowerCase())) fail('Hasło nie może zawierać loginu.');
-    if (new Set(p).size < 5) fail('Hasło jest zbyt proste. Użyj więcej różnych znaków.');
-  }
-
-  async function changePassword({ me, body, ip, ua }) {
+  function changePassword({ me, body, ip, ua }) {
     // Ten sam limit prób co przy logowaniu, na wypadek przejętej sesji.
     const tries = db.get(`SELECT COUNT(*) n FROM logins WHERE user_id = ? AND result = 'wrong' AND at > ?`, me.id, Date.now() - THROTTLE).n;
     if (tries >= TRIES_PER_LOGIN * 2) fail('Za dużo nieudanych prób. Spróbuj ponownie za 15 minut.', 429);
-    if (!await verifyPassword(String(body.current ?? '').slice(0, 200), me.pass_hash)) {
+    if (!verifyKey(readKey(body.current), me.pass_hash)) {
       db.run(`INSERT INTO logins (at,user_id,login,result,ip,ua) VALUES (?,?,?,'wrong',?,?)`, Date.now(), me.id, me.login, ip, ua);
       fail('Obecne hasło się nie zgadza.');
     }
-    checkNewPassword(body.next, me);
-    if (body.next === body.current) fail('Nowe hasło musi się różnić od obecnego.');
-    const hash = await hashPassword(body.next);
+    const hash = readCredentials(body);
     return db.tx(() => {
-      const u = getUser(me.id);
-      if (u.blocked_at || u.pass_hash !== me.pass_hash) fail('Zaloguj się ponownie.', 401);
       db.run('UPDATE users SET pass_hash = ?, must_change = 0 WHERE id = ?', hash, me.id);
       db.run('DELETE FROM sessions WHERE user_id = ?', me.id);
       audit(me.id, me.id, 'Zmiana własnego hasła');
@@ -139,43 +147,54 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
     if (status === 'submitted' && me.id === userId) fail('Karta czeka na zatwierdzenie. Poproś administratora o zwrot do poprawy.', 409);
   }
 
-  function monthData(user, ym) {
-    const first = `${ym}-01`, dates = T.monthDays(ym), last = dates.at(-1), now = T.today();
-    // Dzień przed miesiącem jest potrzebny do nocnych zmian i odpoczynku.
-    const rows = db.all(`SELECT e.*, p.name project FROM entries e LEFT JOIN projects p ON p.id = e.project_id
-      WHERE e.user_id = ? AND e.date BETWEEN ? AND ? ORDER BY e.date, e.start_ts`, user.id, T.addDays(first, -1), last);
+  const byDay = rows => {
+    const map = new Map();
+    for (const r of rows) map.has(r.date) ? map.get(r.date).push(r) : map.set(r.date, [r]);
+    return map;
+  };
+
+  // Jeden miesiąc jednej osoby. `each` dostaje kolejne dni; zestawienie zespołu
+  // go pomija i liczy same sumy.
+  function summarize(user, ym, byDate, now, each) {
     const sum = { work: 0, absence: 0, over: 0, missing: 0, warnings: 0 };
-    let prevEnd = null, prevDay = [];
-    const byDate = Map.groupBy(rows, r => r.date);
-    prevDay = byDate.get(T.addDays(first, -1)) || [];
-    for (const e of prevDay) if (e.end_ts) prevEnd = Math.max(prevEnd ?? 0, e.end_ts);
-    const days = dates.map(date => {
-      const entries = byDate.get(date) || [];
-      const work = entries.filter(e => e.kind === 'praca');
-      const worked = work.reduce((s, e) => s + e.minutes, 0);
-      const absent = entries.filter(e => e.kind !== 'praca').reduce((s, e) => s + e.minutes, 0);
-      const workday = T.isWorkday(date), off = T.holiday(date);
-      const norm = workday ? Math.max(0, user.daily_norm - absent) : 0;
-      const over = Math.max(0, worked - norm);
-      const warnings = [];
-      if (work.some(e => !e.end)) warnings.push('Brak godziny wyjścia');
-      if (work.length && prevEnd && work[0].start_ts - prevEnd < MIN_REST) warnings.push('Odpoczynek od poprzedniego dnia krótszy niż 11 h');
-      if (work.length && !workday) warnings.push(off ? 'Praca w święto' : T.weekday(date) === 0 ? 'Praca w niedzielę' : 'Praca w sobotę');
+    let prevEnd = null;
+    // Dzień przed miesiącem jest potrzebny do sprawdzenia odpoczynku.
+    for (const e of byDate.get(T.addDays(`${ym}-01`, -1)) || []) if (e.end_ts) prevEnd = Math.max(prevEnd ?? 0, e.end_ts);
+    for (const day of T.calendar(ym)) {
+      const { date, weekday, holiday, workday } = day, entries = byDate.get(date) || [], warnings = [];
+      let worked = 0, absent = 0, open = false, first = null, last = 0;
+      for (const e of entries) {
+        if (e.kind !== 'praca') { absent += e.minutes; continue; }
+        worked += e.minutes;
+        first ??= e.start_ts;
+        if (e.end) last = Math.max(last, e.end_ts); else open = true;
+      }
+      const over = Math.max(0, worked - (workday ? Math.max(0, user.daily_norm - absent) : 0));
+      if (open) warnings.push('Brak godziny wyjścia');
+      if (first !== null) {
+        if (prevEnd && first - prevEnd < MIN_REST) warnings.push('Odpoczynek od poprzedniego dnia krótszy niż 11 h');
+        if (!workday) warnings.push(holiday ? 'Praca w święto' : weekday === 0 ? 'Praca w niedzielę' : 'Praca w sobotę');
+        prevEnd = last || null;
+      }
       const missing = workday && !entries.length && date < now && date >= user.start_date;
-      if (work.length) prevEnd = Math.max(...work.map(e => e.end_ts || 0)) || null;
       sum.work += worked; sum.absence += absent; sum.over += over;
       sum.missing += missing; sum.warnings += warnings.length;
-      return { date, weekday: T.weekday(date), holiday: off, workday, worked, absent, over, missing, warnings,
-        entries: entries.map(({ id, kind, start, end, start_ts, end_ts, break_min, minutes, project_id, project, note }) =>
-          ({ id, kind, start, end, start_ts, end_ts, break_min, minutes, project_id, project, note })) };
-    });
+      each?.({ date, weekday, holiday, workday, worked, absent, over, missing, warnings, entries });
+    }
     const nominal = T.monthNorm(ym, user.daily_norm, user.start_date);
     // Usprawiedliwiona nieobecność obniża wymiar czasu pracy (art. 130 § 3 k.p.).
     const norm = Math.max(0, nominal - sum.absence);
-    const spill = prevDay.filter(e => e.end && e.end < e.start).map(e => e.end);
+    return { ...sum, nominal, norm, balance: sum.work - norm };
+  }
+
+  function monthData(user, ym) {
+    const before = T.addDays(`${ym}-01`, -1), now = T.today(), days = [];
+    const byDate = byDay(db.all(`SELECT e.id, e.date, e.kind, e.start, e.end, e.start_ts, e.end_ts, e.break_min, e.minutes, e.project_id, p.name project, e.note
+      FROM entries e LEFT JOIN projects p ON p.id = e.project_id WHERE e.user_id = ? AND e.date BETWEEN ? AND ? ORDER BY e.date, e.start_ts`, user.id, before, `${ym}-31`));
+    const summary = summarize(user, ym, byDate, now, d => days.push(d));
+    const spill = (byDate.get(before) || []).filter(e => e.end && e.end < e.start).map(e => e.end);
     return { user: { id: user.id, name: user.name, position: user.position, daily_norm: user.daily_norm, start_date: user.start_date },
-      month: ym, today: now, days, spill, ...monthStatus(user.id, ym),
-      summary: { ...sum, nominal, norm, balance: sum.work - norm } };
+      month: ym, today: now, days, spill, ...monthStatus(user.id, ym), summary };
   }
 
   function projectId(v, keep) {
@@ -340,11 +359,17 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
   // ---------- panel administratora ----------
 
   function team({ params }) {
-    const ym = month(params[0]), last = T.monthDays(ym).at(-1);
-    const rows = db.all('SELECT * FROM users WHERE start_date <= ? ORDER BY name COLLATE NOCASE', last)
-      .map(u => ({ u, m: monthData(u, ym) }))
-      .filter(({ u, m }) => !u.blocked_at || m.summary.work || m.summary.absence)
-      .map(({ u, m }) => ({ id: u.id, name: u.name, position: u.position, blocked: !!u.blocked_at, status: m.status, ...m.summary }));
+    const ym = month(params[0]), now = T.today(), none = new Map();
+    const perUser = new Map();
+    for (const e of db.all('SELECT user_id, date, kind, start_ts, end_ts, end, minutes FROM entries WHERE date BETWEEN ? AND ? ORDER BY date, start_ts', T.addDays(`${ym}-01`, -1), `${ym}-31`)) {
+      if (!perUser.has(e.user_id)) perUser.set(e.user_id, new Map());
+      const days = perUser.get(e.user_id);
+      days.has(e.date) ? days.get(e.date).push(e) : days.set(e.date, [e]);
+    }
+    const statuses = new Map(db.all('SELECT user_id, status FROM months WHERE month = ?', ym).map(m => [m.user_id, m.status]));
+    const rows = db.all('SELECT id, name, position, daily_norm, start_date, blocked_at FROM users WHERE start_date <= ? ORDER BY name COLLATE NOCASE', `${ym}-31`)
+      .map(u => ({ id: u.id, name: u.name, position: u.position, blocked: !!u.blocked_at, status: statuses.get(u.id) || 'open', ...summarize(u, ym, perUser.get(u.id) || none, now) }))
+      .filter(r => !r.blocked || r.work || r.absence);
     const present = db.all(`SELECT u.id, u.name, e.date, e.start, p.name project FROM entries e JOIN users u ON u.id = e.user_id LEFT JOIN projects p ON p.id = e.project_id WHERE e.kind = 'praca' AND e.end IS NULL ORDER BY e.start_ts`);
     const away = db.all(`SELECT DISTINCT u.id, u.name FROM entries e JOIN users u ON u.id = e.user_id WHERE e.kind <> 'praca' AND e.date = ? AND u.blocked_at IS NULL ORDER BY u.name`, T.today());
     return { month: ym, today: T.today(), rows, present, away };
@@ -366,15 +391,14 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
   }
   const uniqueLogin = (login, id = 0) => { if (db.get('SELECT 1 FROM users WHERE login = ? AND id <> ?', login, id)) fail('Ten login jest już zajęty.', 409); };
 
-  async function createUser({ me, body }) {
-    const u = readUser(body);
-    uniqueLogin(u.login);
-    const password = tempPassword(), hash = await hashPassword(password);
+  // Hasło tymczasowe losuje przeglądarka administratora; serwer go nie zna.
+  function createUser({ me, body }) {
+    const u = readUser(body), hash = readCredentials(body);
     return db.tx(() => {
       uniqueLogin(u.login);
       const id = Number(db.run('INSERT INTO users (login,name,position,role,daily_norm,start_date,pass_hash,created_at) VALUES (?,?,?,?,?,?,?,?)', u.login, u.name, u.position, u.role, u.daily_norm, u.start_date, hash, Date.now()).lastInsertRowid);
       audit(me.id, id, 'Dodano użytkownika', `${u.login}, ${u.role}`);
-      return { id, login: u.login, password };
+      return { id, login: u.login };
     });
   }
 
@@ -413,16 +437,16 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
       return { ok: true };
     });
   }
-  async function resetPassword({ me, params }) {
+  function resetPassword({ me, body, params }) {
     const id = getUser(params[0]).id;
     if (id === me.id) fail('Własne hasło zmienisz w ustawieniach konta.', 409);
-    const password = tempPassword(), hash = await hashPassword(password);
+    const hash = readCredentials(body);
     return db.tx(() => {
       const u = getUser(id);
       db.run('UPDATE users SET pass_hash = ?, must_change = 1 WHERE id = ?', hash, u.id);
       db.run('DELETE FROM sessions WHERE user_id = ?', u.id);
       audit(me.id, u.id, 'Ustawiono hasło tymczasowe');
-      return { login: u.login, password };
+      return { login: u.login };
     });
   }
   function endSessions({ me, params }) {
@@ -467,7 +491,7 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
   function exportMonth({ me, params }) {
     const ym = month(params[0]);
     const rows = db.all(`SELECT u.name, u.login, e.*, p.name project, COALESCE(m.status,'open') status FROM entries e JOIN users u ON u.id = e.user_id
-      LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN months m ON m.user_id = u.id AND m.month = ? WHERE e.date LIKE ? ORDER BY u.name COLLATE NOCASE, e.date, e.start_ts`, ym, ym + '-%');
+      LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN months m ON m.user_id = u.id AND m.month = ? WHERE e.date BETWEEN ? AND ? ORDER BY u.name COLLATE NOCASE, e.date, e.start_ts`, ym, ym + '-01', ym + '-31');
     audit(me.id, null, 'Pobrano zestawienie godzin', ym);
     return csv(`godziny-${ym}.csv`, [['Pracownik', 'Login', 'Data', 'Rodzaj', 'Od', 'Do', 'Przerwa niewliczana (min)', 'Godziny', 'Projekt', 'Uwagi', 'Status karty'],
       ...rows.map(r => [r.name, r.login, r.date, KINDS[r.kind], r.start, r.end, r.break_min, hours(r.minutes), r.project, r.note, STATUSES[r.status]])]);
@@ -503,7 +527,9 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
   // ---------- trasy ----------
   // Poziom dostępu: 'public', 'pending' (także przed zmianą hasła), 'user', 'admin'.
   const routes = [
-    ['GET', '/api/info', 'public', () => ({ company: company() })],
+    ['GET', '/api/info', 'public', () => ({ company: company(), setup: empty() })],
+    ['GET', '/api/salt', 'public', salt],
+    ['POST', '/api/setup', 'public', setup],
     ['POST', '/api/login', 'public', login],
     ['GET', '/api/me', 'pending', ({ me }) => profile(me)],
     ['POST', '/api/password', 'pending', changePassword],
@@ -588,5 +614,5 @@ export async function createApp({ db, adminPassword, generateAdmin = false, logi
     return fail('Nieprawidłowe dane.');
   }
 
-  return { api, cleanup, db, firstAdmin };
+  return { api, cleanup, needsSetup: empty() };
 }

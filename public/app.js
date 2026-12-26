@@ -1,3 +1,5 @@
+import { deriveKey, newCredentials, checkPassword, tempPassword } from './password.js';
+
 // ---------- narzędzia ----------
 class Html { constructor(s) { this.s = s; } toString() { return this.s; } }
 const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -38,7 +40,7 @@ async function api(method, path, body) {
   } catch { throw new Error('Brak połączenia z serwerem. Sprawdź internet i spróbuj ponownie.'); }
   const data = await r.json().catch(() => ({}));
   if (r.ok) return data;
-  if (r.status === 401 && me && path !== '/password') { me = null; dialog.close(); gate(data.error); }
+  if (r.status === 401 && me && !['/password', '/login'].includes(path)) { me = null; dialog.close(); gate(data.error); }
   throw new Error(data.error || 'Nie udało się wykonać tej operacji.');
 }
 
@@ -73,7 +75,8 @@ function runClock() {
 
 // ---------- logowanie ----------
 async function gate(message = '') {
-  const { company } = await api('GET', '/info').catch(() => ({ company: '' }));
+  const { company, setup } = await api('GET', '/info').catch(() => ({ company: '' }));
+  if (setup) return firstRun();
   document.title = 'Logowanie, Karta godzin';
   app.innerHTML = html`<div class="gate"><main class="ticket">
     <header><div class="clock" aria-hidden="true"></div><h1>Karta godzin</h1><p class="soft">${company}</p></header>
@@ -85,16 +88,37 @@ async function gate(message = '') {
     </form></main></div>`;
   runClock();
   $('input').focus();
-  onSubmit($('form', app), async d => { me = await api('POST', '/login', d); enter(); });
+  onSubmit($('form', app), async d => { me = await api('POST', '/login', { login: d.login, key: await keyFor(d.login, d.password) }); enter(); });
+}
+async function keyFor(login, password) {
+  const { salt } = await api('GET', `/salt?${new URLSearchParams({ login })}`);
+  return deriveKey(password, salt);
+}
+function firstRun() {
+  document.title = 'Pierwsze uruchomienie, Karta godzin';
+  app.innerHTML = html`<div class="gate"><main class="ticket"><header><h1>Pierwsze uruchomienie</h1><p class="soft">Załóż konto administratora. Twój login to: admin.</p></header>
+    <form class="form">${errorBox}
+      <label>Kod startowy<input name="code" type="password" autocomplete="off" required><span class="hint">Ten, który został ustawiony przy wdrożeniu (SETUP_CODE).</span></label>
+      <label>Nazwa firmy<input name="company" maxlength="100" required></label>
+      <label>Twoje imię i nazwisko<input name="name" maxlength="100" autocomplete="name" required></label>
+      ${nextFields}<button class="btn main" type="submit">Załóż konto</button></form></main></div>`;
+  onSubmit($('form', app), async d => {
+    if (d.next !== d.again) throw new Error('Hasła różnią się od siebie.');
+    checkPassword(d.next, 'admin');
+    me = await api('POST', '/setup', { code: d.code, company: d.company, name: d.name, ...await newCredentials(d.next) });
+    enter();
+  });
 }
 
-const passwordFields = html`
-  <label>Obecne hasło<input name="current" type="password" autocomplete="current-password" required></label>
+const nextFields = html`
   <label>Nowe hasło<input name="next" type="password" autocomplete="new-password" minlength="10" required><span class="hint">Co najmniej 10 znaków, bez loginu w środku.</span></label>
   <label>Powtórz nowe hasło<input name="again" type="password" autocomplete="new-password" required></label>`;
+const passwordFields = html`<label>Obecne hasło<input name="current" type="password" autocomplete="current-password" required></label>${nextFields}`;
 async function savePassword(d) {
   if (d.next !== d.again) throw new Error('Nowe hasła różnią się od siebie.');
-  await api('POST', '/password', { current: d.current, next: d.next });
+  checkPassword(d.next, me.login);
+  if (d.next === d.current) throw new Error('Nowe hasło musi się różnić od obecnego.');
+  await api('POST', '/password', { current: await keyFor(me.login, d.current), ...await newCredentials(d.next) });
   me = await api('GET', '/me');
 }
 function firstPassword() {
@@ -368,9 +392,11 @@ function userDialog(id) {
     <div class="actions"><button class="btn main" type="submit">${u ? 'Zapisz zmiany' : 'Dodaj użytkownika'}</button>${closeBtn()}${u && u.id !== me.id && html`<button type="button" class="btn" data-do="reset" data-id="${u.id}">Nadaj nowe hasło</button>`}</div></form>`);
   onSubmit($('form', dialog), async d => {
     const body = { role: me.role, ...d, daily_norm: Math.round(+d.norm * 60) };
+    const password = u ? '' : tempPassword();
+    if (!u) Object.assign(body, await newCredentials(password));
     const r = await api(u ? 'PUT' : 'POST', `/admin/users${u ? `/${u.id}` : ''}`, body);
     if (u?.id === me.id) me = await api('GET', '/me');
-    if (u) { dialog.close(); toast('Zapisano zmiany'); } else secretDialog('Dodano użytkownika', r);
+    if (u) { dialog.close(); toast('Zapisano zmiany'); } else secretDialog('Dodano użytkownika', { ...r, password });
     await refresh();
   });
 }
@@ -425,7 +451,7 @@ const ACTIONS = {
   },
   reset(d) {
     const u = byId(d.id);
-    confirmDialog(`Nadać nowe hasło: ${u.name}?`, 'Obecne hasło przestanie działać, a ta osoba zostanie wylogowana.', 'Nadaj nowe hasło', async () => { secretDialog('Nadano nowe hasło', await api('POST', `/admin/users/${u.id}/reset`)); return true; });
+    confirmDialog(`Nadać nowe hasło: ${u.name}?`, 'Obecne hasło przestanie działać, a ta osoba zostanie wylogowana.', 'Nadaj nowe hasło', async () => { const password = tempPassword(), r = await api('POST', `/admin/users/${u.id}/reset`, await newCredentials(password)); secretDialog('Nadano nowe hasło', { ...r, password }); return true; });
   },
   async 'toggle-project'(d) {
     const p = state.projects.find(x => x.id === +d.id);

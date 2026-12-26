@@ -11,7 +11,7 @@ export class KartaGodzin extends DurableObject {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       setZone(env.APP_TZ || undefined);
-      this.app = await createApp({ db: openDb(ctx.storage), adminPassword: env.ADMIN_PASSWORD, loginLogDays: Number(env.LOGIN_LOG_DAYS) || 365 });
+      this.app = await createApp({ db: openDb(ctx.storage), setupCode: env.SETUP_CODE, loginLogDays: Number(env.LOGIN_LOG_DAYS) || 365 });
       if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now() + DAY);
     });
   }

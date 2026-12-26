@@ -32,6 +32,9 @@ export const SCHEMA = `
     ua TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS logins_at ON logins(at);
+  CREATE INDEX IF NOT EXISTS logins_user ON logins(user_id, result, at);
+  CREATE INDEX IF NOT EXISTS logins_ip ON logins(ip, at);
+  CREATE INDEX IF NOT EXISTS logins_login ON logins(login, at);
   CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -51,6 +54,8 @@ export const SCHEMA = `
     updated_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS entries_user_date ON entries(user_id, date);
+  CREATE INDEX IF NOT EXISTS entries_date ON entries(date);
+  CREATE INDEX IF NOT EXISTS entries_open ON entries(user_id) WHERE kind = 'praca' AND end IS NULL;
   CREATE TABLE IF NOT EXISTS months (
     user_id INTEGER NOT NULL REFERENCES users(id),
     month TEXT NOT NULL,

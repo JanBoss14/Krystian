@@ -80,16 +80,25 @@ export function monthDays(ym) {
   return Array.from({ length: new Date(Date.UTC(y, m, 0)).getUTCDate() }, (_, i) => `${ym}-${pad(i + 1)}`);
 }
 
-// Art. 130 § 1–2 k.p. (Dz.U. 2026 poz. 1245): dni od poniedziałku do piątku razy
-// norma dobowa, minus norma za każde święto wypadające w innym dniu niż niedziela
-// (także w sobotę).
-export function monthNorm(ym, daily, from) {
-  let days = 0;
-  for (const d of monthDays(ym)) {
-    if (from && d < from) continue;
-    const w = weekday(d);
-    if (w >= 1 && w <= 5) days++;
-    if (w !== 0 && holiday(d)) days--;
+// Kalendarz miesiąca liczymy raz i pamiętamy: przy zestawieniu zespołu ten sam
+// miesiąc jest potrzebny dla każdej osoby.
+const months = new Map();
+export function calendar(ym) {
+  if (!months.has(ym)) {
+    if (months.size > 48) months.clear();
+    months.set(ym, monthDays(ym).map(date => {
+      const w = weekday(date), off = holiday(date);
+      // Art. 130 § 1–2 k.p. (Dz.U. 2026 poz. 1245): dni od poniedziałku do piątku,
+      // minus jeden za każde święto w innym dniu niż niedziela (także w sobotę).
+      const counts = (w >= 1 && w <= 5 ? 1 : 0) - (w !== 0 && off ? 1 : 0);
+      return { date, weekday: w, holiday: off, workday: isWorkday(date), counts };
+    }));
   }
+  return months.get(ym);
+}
+
+export function monthNorm(ym, daily, from = '') {
+  let days = 0;
+  for (const d of calendar(ym)) if (d.date >= from) days += d.counts;
   return Math.max(0, days) * daily;
 }

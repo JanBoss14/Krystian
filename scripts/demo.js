@@ -1,17 +1,18 @@
 // Uruchamia aplikację z przykładowymi danymi w osobnej bazie: npm run demo
 import { rmSync } from 'node:fs';
 import { createServer } from '../server/node.js';
-import { hashPassword } from '../server/auth.js';
+import { storeKey } from '../server/auth.js';
+import { newCredentials } from '../public/password.js';
 import * as T from '../server/time.js';
 
 const file = 'data/demo.db';
 for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true });
 const PASS = 'demo-karta-2026';
-const app = await createServer({ dbFile: file, adminPassword: PASS });
-const { db } = app, hash = await hashPassword(PASS), now = Date.now(), today = T.today();
+const app = await createServer({ dbFile: file });
+const { db } = app, cred = await newCredentials(PASS), hash = storeKey(cred.salt, cred.key), now = Date.now(), today = T.today();
 const thisMonth = today.slice(0, 7), prevMonth = T.addDays(`${thisMonth}-01`, -1).slice(0, 7);
 db.run(`UPDATE settings SET value = 'Firma Przykładowa' WHERE key = 'company'`);
-db.run(`UPDATE users SET name = 'Marta Zielińska', position = 'Kadry', must_change = 0, start_date = '2023-02-01'`);
+db.run(`INSERT INTO users (login,name,position,role,start_date,pass_hash,must_change,created_at) VALUES ('admin','Marta Zielińska','Kadry','admin','2023-02-01',?,0,?)`, hash, now);
 for (const p of ['Magazyn Poznań', 'Montaż u klienta', 'Biuro', 'Szkolenia']) db.run('INSERT INTO projects (name) VALUES (?)', p);
 const people = [
   ['anna.kowalska', 'Anna Kowalska', 'Koordynatorka magazynu', 480, '07:00', 1],
