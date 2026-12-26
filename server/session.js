@@ -1,13 +1,36 @@
 import { SCHEMA } from './schema.js';
+import { CLOSURES, DEPARTMENTS } from './defaults.js';
 import { newToken } from './auth.js';
 
-// Zakłada tabele przy pierwszym użyciu bazy.
+const SCHEMA_VERSION = '2';
+
+// Zakłada tabele przy pierwszym użyciu bazy i dokłada nowe po aktualizacji.
 export async function prepare(raw) {
-  const ready = await raw.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'`)
-    && await raw.get(`SELECT 1 FROM settings WHERE key = 'version'`);
-  if (ready) return;
+  const exists = await raw.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'`);
+  if (exists && (await raw.get(`SELECT value FROM settings WHERE key = 'schema'`))?.value === SCHEMA_VERSION) return;
   await raw.batch(SCHEMA.split(';').map(s => s.trim()).filter(Boolean).map(s => [s, []]));
-  await raw.batch([['INSERT OR IGNORE INTO settings VALUES (?, ?)', ['salt_secret', newToken()]], ['INSERT OR IGNORE INTO settings VALUES (?, ?)', ['version', '1']]]);
+  await raw.batch([
+    [`INSERT OR IGNORE INTO settings VALUES ('salt_secret', ?), ('version', '1')`, [newToken()]],
+    [`INSERT INTO settings VALUES ('schema', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [SCHEMA_VERSION]],
+    [`UPDATE settings SET value = 'Nazwa szkoły' WHERE key = 'company' AND value = 'Nazwa firmy'`, []],
+    ['INSERT OR IGNORE INTO departments (name) SELECT value FROM json_each(?)', [JSON.stringify(DEPARTMENTS)]],
+    [`INSERT INTO closures (date_from,date_to,name) SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]') FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM closures)`, [JSON.stringify(CLOSURES)]],
+  ]);
+}
+
+// Reguły „kto akceptuje” czekają, aż pojawi się konto o danym loginie, i działają raz.
+export const APPLY_RULES = [
+  'INSERT OR IGNORE INTO approvers SELECT u.id, r.department_id FROM approver_rules r JOIN users u ON u.login = r.login',
+  'DELETE FROM approver_rules WHERE login IN (SELECT login FROM users)',
+];
+export async function presetApprovers(raw, rules) {
+  const text = JSON.stringify(rules);
+  if ((await raw.get(`SELECT value FROM settings WHERE key = 'package_rules'`))?.value === text) return;
+  await raw.batch([
+    [`INSERT OR IGNORE INTO approver_rules SELECT r.key, d.id FROM json_each(?) r JOIN departments d ON r.value = '*' OR (r.type = 'array' AND d.name IN (SELECT value FROM json_each(r.value)))`, [text]],
+    ...APPLY_RULES.map(q => [q, []]),
+    [`INSERT INTO settings VALUES ('package_rules', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [text]],
+  ]);
 }
 
 // Konto administratora z hasłem ustalonym przy budowaniu paczki (tylko skrót).

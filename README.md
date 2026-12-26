@@ -1,6 +1,11 @@
 # Karta godzin
 
-Strona do raportowania godzin pracy z panelem administratora. Działa w Cloudflare (Pages z bazą D1 albo Workers z Durable Objects) albo na własnym serwerze z Node.js 22.13 lub nowszym.
+Strona, na której pracownicy szkół wpisują godziny planowe (P) i doraźne (D), osobno dla każdej szkoły. Wyznaczone osoby akceptują każdy dzień, a administrator pobiera raport do Excela, zarządza kontami i widzi historię logowań. Działa w Cloudflare (Pages z bazą D1 albo Workers z Durable Objects) albo na własnym serwerze z Node.js 22.13 lub nowszym.
+
+- **Tygodnie** biegną od poniedziałku do niedzieli. Dni innego miesiąca, święta i przerwy z Ustawień są zablokowane, także po stronie serwera.
+- **Norma** jest tygodniowa (pensum) i maleje o 1/5 za każdy zablokowany dzień od poniedziałku do piątku. Godziny ponad normę to nadwyżka P + D nad normą, liczona osobno w każdym tygodniu.
+- **Zmiana godzin** cofa akceptację tego dnia. Korekty innych osób i zmiany zaakceptowanych godzin zostawiają ślad na karcie.
+- **Listę pracowników** wczytuje się w Użytkownikach z pliku .xlsx lub .csv. Strona tworzy hasła tymczasowe i zapisuje je do pliku.
 
 ## Podgląd z przykładowymi danymi
 
@@ -8,7 +13,7 @@ Strona do raportowania godzin pracy z panelem administratora. Działa w Cloudfla
 npm run demo
 ```
 
-Otwórz http://localhost:3000. Loginy: `admin` (administrator) i `anna.kowalska` (pracownik), hasło `demo-karta-2026`. Każde uruchomienie tworzy dane od nowa w `data/demo.db`.
+Otwórz http://localhost:3000. Loginy: `admin` (administrator), `dyrektor` (akceptuje godziny) i `anna.kowalska` (pracownik), hasło `demo-karta-2026`. Każde uruchomienie tworzy dane od nowa w `data/demo.db`.
 
 ## Wdrożenie w Cloudflare
 
@@ -22,6 +27,8 @@ Bez GitHuba, terminala i instalowania programów. `npm run paczka` tworzy zawart
 4. Wgraj ten sam ZIP drugi raz, żeby podpięcie bazy zaczęło działać.
 
 Zamiast kodu startowego można od razu ustalić hasło konta `admin`: `ADMIN_PASSWORD=... npm run paczka`. W pliku jest tylko jego skrót. Taka paczka ustawia też nowe hasło, jeśli konto już istnieje, więc przydaje się po utracie dostępu.
+
+Osoby akceptujące można ustalić z góry w pliku `dane/akceptujacy.json` (poza repozytorium), na przykład `{"login1": ["LO"], "login2": "*"}`. Przy aktualizacji zamiast hasła podaj `ADMIN_HASH`, skrót z poprzedniej paczki, żeby nie cofnąć zmienionego hasła.
 
 Aktualizacja to wgranie nowego ZIP-a. Dane są w bazie D1, więc zostają. Region danych wybiera się przy tworzeniu bazy.
 
@@ -45,15 +52,15 @@ npx wrangler secret put SETUP_CODE
 1. `wrangler login` otworzy przeglądarkę, żeby połączyć się z Twoim kontem.
 2. `npm run deploy` wyśle stronę i pokaże jej adres, na przykład `https://karta-godzin.twoja-nazwa.workers.dev`.
 3. Ostatnie polecenie zapyta o kod startowy. Wymyśl długi, na przykład 20 losowych znaków. Chroni on nową stronę, zanim założysz konto administratora.
-4. Wejdź na adres strony, wpisz kod startowy, nazwę firmy i własne hasło. Od tej chwili logujesz się jako `admin`, a kod startowy przestaje działać.
+4. Wejdź na adres strony, wpisz kod startowy, nazwę szkoły i własne hasło. Od tej chwili logujesz się jako `admin`, a kod startowy przestaje działać.
 
 Własną domenę dodasz w panelu Cloudflare: Workers, `karta-godzin`, ustawienia domen. Kolejne wersje wysyłasz przez `npm run deploy`, dane zostają.
 
-**Koszt:** aplikacja jest przygotowana na darmowy plan Workers i nie wymaga karty płatniczej ani własnej domeny. Darmowy plan pozwala na 100 000 żądań i 100 000 zapisanych wierszy dziennie oraz 10 ms czasu procesora na żądanie. Najcięższe widoki (zestawienie zespołu i plik do Excela) zajmowały w testach do około 10 ms przy 60 pracownikach. Przy większej firmie mogą przestać się mieścić.
+**Koszt:** aplikacja jest przygotowana na darmowy plan Workers i nie wymaga karty płatniczej ani własnej domeny. Darmowy plan pozwala na 100 000 żądań i 100 000 zapisanych wierszy dziennie oraz 10 ms czasu procesora na żądanie. Sumy raportu i plik Excel liczy przeglądarka, a nie serwer.
 
 **Dane w UE:** `DATA_REGION` w `wrangler.jsonc` ma wartość `eu`. Nie zmieniaj jej po starcie, bo aplikacja zacznie wtedy od pustej bazy. Nie zmieniaj też nazw `KartaGodzin` i `karta-godzin` ani nie usuwaj Workera, bo stracisz dostęp do danych.
 
-**Kopia zapasowa:** co miesiąc pobierz zestawienie godzin z zakładki Zespół. Osobnego przycisku pełnej kopii bazy nie ma.
+**Kopia zapasowa:** co miesiąc pobierz raport Excel z zakładki Raport. Osobnego przycisku pełnej kopii bazy nie ma.
 
 Próba na własnym komputerze: utwórz plik `.dev.vars` z linią `SETUP_CODE=...` i uruchom `npm run dev:cloudflare`.
 

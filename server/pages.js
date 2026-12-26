@@ -1,12 +1,13 @@
 // Paczka wrzucana ręcznie w panelu Cloudflare Pages: baza D1 podpięta jako DB.
 import { respond } from './cloudflare.js';
 import { d1 } from './db-cloudflare.js';
-import { prepare, presetAdmin } from './session.js';
+import { prepare, presetAdmin, presetApprovers } from './session.js';
 import { today } from './time.js';
 
 let ready = null;
 const start = async raw => {
   await prepare(raw);
+  if (PACKAGE_APPROVERS) await presetApprovers(raw, PACKAGE_APPROVERS);
   if (PACKAGE_ADMIN) await presetAdmin(raw, PACKAGE_ADMIN, today());
 };
 

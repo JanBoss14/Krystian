@@ -1,14 +1,11 @@
 import * as T from './time.js';
-import { openSession } from './session.js';
+import { APPLY_RULES, openSession } from './session.js';
 import { storeKey, saltOf, verifyKey, sameSecret, fakeSalt, newToken, hashToken } from './auth.js';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const SESSION_IDLE = 12 * HOUR, SESSION_MAX = 7 * DAY;
 const THROTTLE = 15 * MIN, TRIES_PER_LOGIN = 5, TRIES_PER_IP = 30;
-const MAX_PUNCH = 16 * HOUR, MIN_REST = 11 * HOUR;
-const KINDS = { praca: 'Praca', urlop: 'Urlop', chorobowe: 'Zwolnienie lekarskie', inna: 'Inna nieobecność' };
 const RESULTS = { ok: 'Zalogowano', wrong: 'Błędne hasło', unknown: 'Nieznany login', blocked: 'Konto zablokowane', throttled: 'Za dużo prób' };
-const STATUSES = { open: 'W trakcie', submitted: 'Czeka na zatwierdzenie', approved: 'Zatwierdzona', returned: 'Do poprawy' };
 
 class Fail extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -20,7 +17,6 @@ const text = (v, max, label) => {
   return s;
 };
 const need = (v, max, label) => text(v, max, label) || fail(`Uzupełnij pole: ${label.toLowerCase()}.`);
-const hm = m => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
 
 // Do tego skrótu nie pasuje żaden klucz; wyrównuje pracę przy nieznanym loginie.
 const dummy = `x.${'A'.repeat(43)}`;
@@ -44,7 +40,8 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     await db.run('INSERT INTO audit (at,actor_id,target_id,action,detail) VALUES (?,?,?,?,?)', Date.now(), actor, target, action, detail);
   const getUser = async id => (await db.get('SELECT * FROM users WHERE id = ?', Number(id) || 0)) || fail('Nie ma takiego użytkownika.', 404);
   const company = async () => (await db.get(`SELECT value FROM settings WHERE key = 'company'`)).value;
-  const profile = async u => ({ id: u.id, login: u.login, name: u.name, role: u.role, daily_norm: u.daily_norm, start_date: u.start_date, must_change: !!u.must_change, company: (await company()) });
+  const approves = async id => (await db.all('SELECT department_id id FROM approvers WHERE user_id = ?', id)).map(r => r.id);
+  const profile = async u => ({ id: u.id, login: u.login, name: u.name, role: u.role, must_change: !!u.must_change, approver: (await approves(u.id)).length > 0, company: await company() });
 
   // ---------- logowanie ----------
 
@@ -67,7 +64,7 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     if ((await db.get(`SELECT COUNT(*) n FROM logins WHERE login = 'kod startowy' AND result = 'wrong' AND at > ? AND id < ?`, Date.now() - THROTTLE, attempt)).n >= 10) fail('Za dużo nieudanych prób. Spróbuj ponownie za 15 minut.', 429);
     if (!(await sameSecret(String(body.code ?? '').trim(), setupCode.trim()))) fail('Kod startowy się nie zgadza.', 401);
     await db.run('DELETE FROM logins WHERE id = ?', attempt);
-    const hash = await readCredentials(body), name = need(body.name, 100, 'Imię i nazwisko'), firm = need(body.company, 100, 'Nazwa firmy');
+    const hash = await readCredentials(body), name = need(body.name, 100, 'Imię i nazwisko'), firm = need(body.company, 100, 'Nazwa szkoły lub zespołu');
     const cookie = await db.tx(async () => {
       if (!(await empty())) fail('Aplikacja jest już skonfigurowana. Zaloguj się.', 409);
       await db.run(`INSERT INTO users (id,login,name,role,start_date,pass_hash,must_change,created_at) VALUES (1,'admin',?,'admin',?,?,0,?)`, name, T.today(), hash, Date.now());
@@ -141,286 +138,199 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
 
   // ---------- karta godzin ----------
 
-  const subject = async (me, id) => {
-    if (!id || Number(id) === me.id) return me;
-    if (me.role !== 'admin') fail('Nie masz dostępu do tej karty.', 403);
-    return await getUser(id);
-  };
-  const monthStatus = async (userId, ym) => (await db.get('SELECT status, comment, changed_at FROM months WHERE user_id = ? AND month = ?', userId, ym)) || { status: 'open', comment: '', changed_at: null };
-  async function assertEditable(me, userId, date) {
-    const { status } = await monthStatus(userId, date.slice(0, 7));
-    if (status === 'approved') fail('Ta karta jest zatwierdzona. Administrator musi ją najpierw otworzyć.', 409);
-    if (status === 'submitted' && me.id === userId) fail('Karta czeka na zatwierdzenie. Poproś administratora o zwrot do poprawy.', 409);
-  }
-
-  const byDay = rows => {
-    const map = new Map();
-    for (const r of rows) map.has(r.date) ? map.get(r.date).push(r) : map.set(r.date, [r]);
-    return map;
-  };
-
-  // Jeden miesiąc jednej osoby. `each` dostaje kolejne dni; zestawienie zespołu
-  // go pomija i liczy same sumy.
-  function summarize(user, ym, byDate, now, each) {
-    const sum = { work: 0, absence: 0, over: 0, missing: 0, warnings: 0 };
-    let prevEnd = null;
-    // Dzień przed miesiącem jest potrzebny do sprawdzenia odpoczynku.
-    for (const e of byDate.get(T.addDays(`${ym}-01`, -1)) || []) if (e.end_ts) prevEnd = Math.max(prevEnd ?? 0, e.end_ts);
-    for (const day of T.calendar(ym)) {
-      const { date, weekday, holiday, workday } = day, entries = byDate.get(date) || [], warnings = [];
-      let worked = 0, absent = 0, open = false, first = null, last = 0;
-      for (const e of entries) {
-        if (e.kind !== 'praca') { absent += e.minutes; continue; }
-        worked += e.minutes;
-        first ??= e.start_ts;
-        if (e.end) last = Math.max(last, e.end_ts); else open = true;
-      }
-      const over = Math.max(0, worked - (workday ? Math.max(0, user.daily_norm - absent) : 0));
-      if (open) warnings.push('Brak godziny wyjścia');
-      if (first !== null) {
-        if (prevEnd && first - prevEnd < MIN_REST) warnings.push('Odpoczynek od poprzedniego dnia krótszy niż 11 h');
-        if (!workday) warnings.push(holiday ? 'Praca w święto' : weekday === 0 ? 'Praca w niedzielę' : 'Praca w sobotę');
-        prevEnd = last || null;
-      }
-      const missing = workday && !entries.length && date < now && date >= user.start_date;
-      sum.work += worked; sum.absence += absent; sum.over += over;
-      sum.missing += missing; sum.warnings += warnings.length;
-      each?.({ date, weekday, holiday, workday, worked, absent, over, missing, warnings, entries });
-    }
-    const nominal = T.monthNorm(ym, user.daily_norm, user.start_date);
-    // Usprawiedliwiona nieobecność obniża wymiar czasu pracy (art. 130 § 3 k.p.).
-    const norm = Math.max(0, nominal - sum.absence);
-    return { ...sum, nominal, norm, balance: sum.work - norm };
-  }
-
-  async function monthData(user, ym) {
-    const before = T.addDays(`${ym}-01`, -1), now = T.today(), days = [];
-    const byDate = byDay((await db.all(`SELECT e.id, e.date, e.kind, e.start, e.end, e.start_ts, e.end_ts, e.break_min, e.minutes, e.project_id, p.name project, e.note
-      FROM entries e LEFT JOIN projects p ON p.id = e.project_id WHERE e.user_id = ? AND e.date BETWEEN ? AND ? ORDER BY e.date, e.start_ts`, user.id, before, `${ym}-31`)));
-    const summary = summarize(user, ym, byDate, now, d => days.push(d));
-    const spill = (byDate.get(before) || []).filter(e => e.end && e.end < e.start).map(e => e.end);
-    return { user: { id: user.id, name: user.name, position: user.position, daily_norm: user.daily_norm, start_date: user.start_date },
-      month: ym, today: now, days, spill, ...monthStatus(user.id, ym), summary };
-  }
-
-  async function projectId(v, keep) {
-    if (v === null || v === undefined || v === '') return null;
-    const p = await db.get('SELECT * FROM projects WHERE id = ?', Number(v) || 0);
-    if (!p || (!p.active && p.id !== keep)) fail('Wybierz projekt z listy.');
-    return p.id;
-  }
-
-  async function readWork(user, body, old) {
-    const { date, start } = body;
-    if (!T.isDate(date)) fail('Podaj prawidłową datę.');
-    if (date > T.today()) fail('Godzin pracy nie można wpisać z wyprzedzeniem.');
-    if (date < user.start_date) fail(`Zatrudnienie zaczyna się ${user.start_date}. Wcześniejszych dni nie można uzupełniać.`);
-    if (!T.isTime(start)) fail('Podaj godzinę rozpoczęcia.');
-    if (!T.isTime(body.end)) fail('Podaj godzinę zakończenia.');
-    if (start === body.end) fail('Początek i koniec pracy nie mogą być takie same.');
-    const [from, to] = T.span(date, start, body.end);
-    const brk = Number(body.break_min || 0);
-    if (!Number.isInteger(brk) || brk < 0) fail('Przerwę podaj w pełnych minutach.');
-    const minutes = Math.round((to - from) / MIN) - brk;
-    if (minutes <= 0) fail('Przerwa jest dłuższa niż czas pracy.');
-    await assertFree(user.id, from, to, old?.id);
-    return { date, kind: 'praca', start, end: body.end, start_ts: from, end_ts: to, break_min: brk, minutes,
-      project_id: (await projectId(body.project_id, old?.project_id)), note: text(body.note, 300, 'Uwagi') };
-  }
-
-  async function assertFree(userId, from, to, exceptId = 0) {
-    const hit = await db.get(`SELECT date, start, end FROM entries WHERE user_id = ? AND kind = 'praca' AND id <> ? AND start_ts < ? AND COALESCE(end_ts, 9e15) > ?`, userId, exceptId, to, from);
-    if (hit) fail(`Te godziny nakładają się na wpis ${hit.date}, ${hit.start}–${hit.end || 'trwa'}.`, 409);
-  }
-
-  // `taken` to minuty nieobecności już wpisane w danym dniu.
-  function readAbsence(user, body, date, taken) {
-    if (!T.isDate(date)) fail('Podaj prawidłową datę.');
-    if (date < user.start_date) fail(`Zatrudnienie zaczyna się ${user.start_date}. Wcześniejszych dni nie można uzupełniać.`);
-    if (date > T.addDays(T.today(), 400)) fail('Nieobecność można wpisać najwyżej na rok naprzód.');
-    if (!T.isWorkday(date)) fail('To dzień wolny, więc nie trzeba wpisywać nieobecności.');
-    const minutes = body.minutes ? Number(body.minutes) : user.daily_norm;
-    if (!Number.isInteger(minutes) || minutes <= 0) fail('Podaj liczbę godzin nieobecności.');
-    if (minutes + taken > user.daily_norm) fail(`${date}: nieobecność przekracza normę dnia (${hm(user.daily_norm)}).`, 409);
-    return { date, kind: body.kind, start: null, end: null, start_ts: null, end_ts: null, break_min: 0, minutes, project_id: null, note: text(body.note, 300, 'Uwagi') };
-  }
-  const absences = async (userId, from, to, exceptId = 0) => new Map((await db.all(`SELECT date, SUM(minutes) m FROM entries WHERE user_id = ? AND date BETWEEN ? AND ? AND kind <> 'praca' AND id <> ? GROUP BY date`, userId, from, to, exceptId)).map(r => [r.date, r.m]));
-
-  const describe = e => e.kind === 'praca' ? `${e.date}, ${e.start}–${e.end || 'trwa'}, przerwa ${e.break_min} min` : `${e.date}, ${KINDS[e.kind].toLowerCase()} ${hm(e.minutes)}`;
-  const COLUMNS = ['date', 'kind', 'start', 'end', 'start_ts', 'end_ts', 'break_min', 'minutes', 'project_id', 'note'];
-  // Jedno polecenie niezależnie od liczby dni: darmowy plan ogranicza liczbę zapytań.
-  const insertEntries = async (userId, list) => { await db.run(`INSERT INTO entries (user_id,updated_at,${COLUMNS}) SELECT ?,?,${COLUMNS.map(c => `json_extract(value,'$.${c}')`)} FROM json_each(?)`, userId, Date.now(), JSON.stringify(list)); };
-
-  async function addEntry({ me, body }) {
-    const user = await subject(me, body.user);
-    if (!Object.hasOwn(KINDS, body.kind)) fail('Wybierz rodzaj wpisu.');
-    return await db.tx(async () => {
-      const list = [];
-      if (body.kind === 'praca') list.push((await readWork(user, body)));
-      else {
-        const until = body.until || body.date;
-        if (!T.isDate(body.date) || !T.isDate(until) || until < body.date) fail('Data końcowa musi być taka sama lub późniejsza niż początkowa.');
-        if (until > T.addDays(body.date, 366)) fail('Jednorazowo można wpisać najwyżej rok.');
-        const taken = await absences(user.id, body.date, until);
-        for (let d = body.date; d <= until; d = T.addDays(d, 1)) if (d === until && d === body.date || T.isWorkday(d)) list.push(readAbsence(user, body, d, taken.get(d) || 0));
-        if (!list.length) fail('W tym okresie są tylko dni wolne.');
-      }
-      for (const ym of new Set(list.map(e => e.date.slice(0, 7)))) await assertEditable(me, user.id, ym);
-      await insertEntries(user.id, list);
-      await audit(me.id, user.id, 'Dodano wpis', list.length > 1 ? `${describe(list[0])} do ${list.at(-1).date}` : describe(list[0]));
-      return { ok: true, count: list.length };
-    });
-  }
-
-  async function ownEntry(me, id) {
-    const e = await db.get('SELECT * FROM entries WHERE id = ?', Number(id) || 0);
-    if (!e || (e.user_id !== me.id && me.role !== 'admin')) fail('Nie ma takiego wpisu.', 404);
-    await assertEditable(me, e.user_id, e.date);
-    return e;
-  }
-  async function editEntry({ me, body, params }) {
-    return await db.tx(async () => {
-      const old = await ownEntry(me, params[0]), user = await getUser(old.user_id);
-      if (!Object.hasOwn(KINDS, body.kind)) fail('Wybierz rodzaj wpisu.');
-      const e = body.kind === 'praca' ? (await readWork(user, body, old)) : readAbsence(user, body, body.date, (await absences(user.id, String(body.date), String(body.date), old.id)).get(body.date) || 0);
-      await assertEditable(me, user.id, e.date);
-      await db.run(`UPDATE entries SET date=?,kind=?,start=?,end=?,start_ts=?,end_ts=?,break_min=?,minutes=?,project_id=?,note=?,updated_at=? WHERE id=?`,
-        e.date, e.kind, e.start, e.end, e.start_ts, e.end_ts, e.break_min, e.minutes, e.project_id, e.note, Date.now(), old.id);
-      await audit(me.id, user.id, 'Zmieniono wpis', `${describe(old)} na ${describe(e)}`);
-      return { ok: true };
-    });
-  }
-  async function deleteEntry({ me, params }) {
-    return await db.tx(async () => {
-      const e = await ownEntry(me, params[0]);
-      await db.run('DELETE FROM entries WHERE id = ?', e.id);
-      await audit(me.id, e.user_id, 'Usunięto wpis', describe(e));
-      return { ok: true };
-    });
-  }
-
-  const openEntry = async id => await db.get(`SELECT e.*, p.name project FROM entries e LEFT JOIN projects p ON p.id = e.project_id WHERE e.user_id = ? AND e.kind = 'praca' AND e.end IS NULL`, id);
-
-  async function punch({ me, body }) {
-    return await db.tx(async () => {
-      const now = Math.floor(Date.now() / MIN) * MIN, date = T.dateOf(now), time = T.timeOf(now), open = await openEntry(me.id);
-      if (body.action === 'in') {
-        if (open) fail('Masz już odbite wejście. Najpierw odbij wyjście.', 409);
-        if (date < me.start_date) fail('Zatrudnienie jeszcze się nie zaczęło.');
-        await assertEditable(me, me.id, date);
-        await assertFree(me.id, now, now + 1);
-        await insertEntries(me.id, [{ date, kind: 'praca', start: time, end: null, start_ts: now, end_ts: null, break_min: 0, minutes: 0, project_id: (await projectId(body.project_id)), note: '' }]);
-        await audit(me.id, me.id, 'Odbito wejście', `${date} ${time}`);
-      } else if (body.action === 'out') {
-        if (!open) fail('Nie ma odbitego wejścia.', 409);
-        await assertEditable(me, me.id, open.date);
-        const length = now - open.start_ts;
-        if (length < MIN) fail('Od wejścia nie minęła jeszcze minuta.');
-        if (length > MAX_PUNCH) fail(`Wejście z ${open.date} jest otwarte ponad 16 godzin. Otwórz ten dzień i wpisz godzinę wyjścia ręcznie.`, 409);
-        await assertFree(me.id, open.start_ts, now, open.id);
-        await db.run('UPDATE entries SET end = ?, end_ts = ?, minutes = ?, updated_at = ? WHERE id = ?', time, now, Math.round(length / MIN), Date.now(), open.id);
-        await audit(me.id, me.id, 'Odbito wyjście', `${date} ${time}`);
-      } else fail('Nieznana operacja.');
-      return { ok: true, time };
-    });
-  }
-
-  const setMonth = async (userId, ym, status, comment, by) => await db.run(`INSERT INTO months (user_id,month,status,comment,changed_at,changed_by) VALUES (?,?,?,?,?,?)
-    ON CONFLICT (user_id,month) DO UPDATE SET status=excluded.status, comment=excluded.comment, changed_at=excluded.changed_at, changed_by=excluded.changed_by`, userId, ym, status, comment, Date.now(), by);
   const month = s => T.isMonth(s) ? s : fail('Nieprawidłowy miesiąc.');
+  const departments = () => db.all('SELECT id, name, active FROM departments ORDER BY id');
+  const hour = v => typeof v === 'number' && v >= 0 && v <= 24 && Number.isInteger(v * 4) ? v : fail('Godziny podaj jako liczbę od 0 do 24, z dokładnością do ćwierci.');
 
-  async function submitMonth({ me, params }) {
-    const ym = month(params[0]);
-    return await db.tx(async () => {
-      const { status } = await monthStatus(me.id, ym);
-      if (status === 'submitted' || status === 'approved') fail('Ta karta została już wysłana.', 409);
-      if (ym > T.today().slice(0, 7)) fail('Ten miesiąc jeszcze się nie zaczął.');
-      if ((await openEntry(me.id))?.date.startsWith(ym)) fail('Jeden z dni nie ma godziny wyjścia. Uzupełnij go przed wysłaniem.', 409);
-      if (!(await db.get('SELECT 1 FROM entries WHERE user_id = ? AND date LIKE ?', me.id, ym + '-%'))) fail('Karta jest pusta. Wpisz godziny przed wysłaniem.');
-      await setMonth(me.id, ym, 'submitted', '', me.id);
-      await audit(me.id, me.id, 'Wysłano kartę', ym);
+  // Dni wolne widoczne na karcie miesiąca, razem z brzegami sąsiednich miesięcy.
+  async function lockedDays(ym) {
+    const from = T.addDays(`${ym}-01`, -6), to = T.addDays(T.monthDays(ym).at(-1), 6), locked = {};
+    const closures = await db.all('SELECT * FROM closures WHERE date_from <= ? AND date_to >= ? ORDER BY id', to, from);
+    for (let d = from; d <= to; d = T.addDays(d, 1)) {
+      const reason = T.holiday(d) || closures.find(c => c.date_from <= d && c.date_to >= d)?.name;
+      if (reason) locked[d] = reason;
+    }
+    return locked;
+  }
+
+  // Co zalogowana osoba może zrobić z kartą: null oznacza wszystkie szkoły.
+  async function access(me, id) {
+    const own = !id || Number(id) === me.id;
+    const user = own ? me : await getUser(id), mine = await approves(me.id);
+    if (!own && me.role !== 'admin' && !mine.length) fail('Nie masz dostępu do tej karty.', 403);
+    const all = own || me.role === 'admin';
+    return { user, own, see: all ? null : mine, edit: all ? null : mine, approve: own ? [] : mine };
+  }
+
+  async function getCard({ me, params, query }) {
+    const ym = month(params[0]), { user, own, see, edit, approve } = await access(me, query.get('user'));
+    const visible = r => !see || see.includes(r.department_id);
+    const [schools, locked, rows, recent, staff, changes, approvers] = [
+      await departments(), await lockedDays(ym),
+      await db.all(`SELECT h.date, h.department_id, h.p, h.d, h.approved_at, a.name approved_by FROM hours h LEFT JOIN users a ON a.id = h.approved_by WHERE h.user_id = ? AND h.date BETWEEN ? AND ?`, user.id, `${ym}-01`, `${ym}-31`),
+      await db.all('SELECT DISTINCT department_id id FROM hours WHERE user_id = ? AND date BETWEEN ? AND ?', user.id, T.addDays(`${ym}-01`, -40), `${ym}-31`),
+      await db.get('SELECT email, pensum FROM staff WHERE user_id = ?', user.id),
+      await db.all(`SELECT c.*, a.name actor FROM corrections c JOIN users a ON a.id = c.actor_id WHERE c.user_id = ? AND c.date BETWEEN ? AND ? ORDER BY c.id DESC LIMIT 100`, user.id, `${ym}-01`, `${ym}-31`),
+      await db.all('SELECT p.department_id, u.name FROM approvers p JOIN users u ON u.id = p.user_id WHERE u.blocked_at IS NULL ORDER BY u.name'),
+    ];
+    const full = !see || schools.every(s => !s.active || see.includes(s.id));
+    return { month: ym, own, full, locked, edit, approve, schools, approvers,
+      user: { id: user.id, name: user.name, login: user.login, email: staff?.email || '', pensum: full ? staff?.pensum ?? null : null },
+      rows: rows.filter(visible), recent: recent.map(r => r.id).filter(id => !see || see.includes(id)), changes: changes.filter(visible) };
+  }
+
+  const cellKey = c => `${c.date}|${c.department_id}`;
+  function readCells(body, ym) {
+    if (!Array.isArray(body.cells) || !body.cells.length || body.cells.length > 400) fail('Nie ma nic do zapisania.');
+    const seen = new Set();
+    return body.cells.map(c => {
+      const cell = { date: c?.date, department_id: Number(c?.department_id), p: hour(c?.p), d: hour(c?.d) };
+      if (!T.isDate(cell.date) || !cell.date.startsWith(ym)) fail('Wpisywać można tylko dni wybranego miesiąca.');
+      if (seen.has(cellKey(cell))) fail('Ten sam dzień i szkoła powtarzają się.');
+      seen.add(cellKey(cell));
+      return cell;
+    });
+  }
+  const currentHours = async (userId, ym) => new Map((await db.all('SELECT date, department_id, p, d, approved_at FROM hours WHERE user_id = ? AND date BETWEEN ? AND ?', userId, `${ym}-01`, `${ym}-31`)).map(r => [cellKey(r), r]));
+  const STALE = 'Karta zmieniła się w międzyczasie. Odśwież stronę i wprowadź zmiany jeszcze raz.';
+
+  async function saveCard({ me, body, params }) {
+    const ym = month(params[0]), cells = readCells(body, ym), now = Date.now();
+    return db.tx(async () => {
+      const { user, own, edit } = await access(me, body.user);
+      const schools = new Map((await departments()).map(s => [s.id, s])), locked = await lockedDays(ym), before = await currentHours(user.id, ym);
+      const save = [], remove = [], log = [];
+      cells.forEach((c, i) => {
+        const old = before.get(cellKey(c)), was = body.cells[i].was;
+        if (!Array.isArray(was) || was[0] !== (old?.p || 0) || was[1] !== (old?.d || 0)) fail(STALE, 409);
+        if (locked[c.date] && (c.p || c.d)) fail(`${c.date} to dzień wolny (${locked[c.date]}), nie można wpisać godzin.`);
+        const school = schools.get(c.department_id);
+        if (!school || (!school.active && !old)) fail('Wybierz szkołę z listy.');
+        if (edit && !edit.includes(c.department_id)) fail(`Nie możesz poprawiać godzin w szkole ${school.name}.`, 403);
+        if (c.p === was[0] && c.d === was[1]) return;
+        // Ślad zostaje, gdy poprawia ktoś inny albo zmieniają się zaakceptowane godziny.
+        if (!own || old?.approved_at) log.push({ date: c.date, department_id: c.department_id, old_p: was[0], old_d: was[1], new_p: c.p, new_d: c.d });
+        if (c.p || c.d) { save.push(c); before.set(cellKey(c), c); } else { remove.push(cellKey(c)); before.delete(cellKey(c)); }
+      });
+      const days = {};
+      for (const c of before.values()) if ((days[c.date] = (days[c.date] || 0) + c.p + c.d) > 24) fail(`${c.date}: suma godzin ze wszystkich szkół przekracza 24.`);
+      // Zmieniony dzień traci akceptację, bo nowy wiersz jej nie ma.
+      if (save.length) await db.run(`INSERT OR REPLACE INTO hours (user_id,date,department_id,p,d,updated_at) SELECT ?, json_extract(value,'$.date'), json_extract(value,'$.department_id'), json_extract(value,'$.p'), json_extract(value,'$.d'), ? FROM json_each(?)`, user.id, now, JSON.stringify(save));
+      if (remove.length) await db.run(`DELETE FROM hours WHERE user_id = ? AND date BETWEEN ? AND ? AND date || '|' || department_id IN (SELECT value FROM json_each(?))`, user.id, `${ym}-01`, `${ym}-31`, JSON.stringify(remove));
+      if (log.length) await db.run(`INSERT INTO corrections (at,actor_id,user_id,date,department_id,old_p,old_d,new_p,new_d) SELECT ?,?,?, json_extract(value,'$.date'), json_extract(value,'$.department_id'), json_extract(value,'$.old_p'), json_extract(value,'$.old_d'), json_extract(value,'$.new_p'), json_extract(value,'$.new_d') FROM json_each(?)`, now, me.id, user.id, JSON.stringify(log));
+      if (save.length || remove.length) await audit(me.id, user.id, own ? 'Zapisano kartę' : 'Skorygowano kartę', `${ym}, zmienione pola: ${save.length + remove.length}`);
       return { ok: true };
     });
   }
 
-  async function decideMonth({ me, body, params }) {
-    const ym = month(params[0]), user = await getUser(body.user);
-    return await db.tx(async () => {
-      const { status } = await monthStatus(user.id, ym);
-      if (body.action === 'approve') {
-        if (status !== 'submitted') fail('Zatwierdzić można tylko wysłaną kartę.', 409);
-        if (user.id === me.id && (await db.get(`SELECT 1 FROM users WHERE role = 'admin' AND blocked_at IS NULL AND id <> ?`, me.id))) fail('Własną kartę musi zatwierdzić inny administrator.', 403);
-        if ((await openEntry(user.id))?.date.startsWith(ym)) fail('Jeden z dni nie ma godziny wyjścia.', 409);
-        await setMonth(user.id, ym, 'approved', '', me.id);
-        await audit(me.id, user.id, 'Zatwierdzono kartę', ym);
-      } else if (body.action === 'return') {
-        if (!['submitted', 'approved'].includes(status)) fail('Tej karty nie trzeba zwracać, pracownik może ją edytować.', 409);
-        const comment = need(body.comment, 500, 'Co poprawić');
-        await setMonth(user.id, ym, 'returned', comment, me.id);
-        await audit(me.id, user.id, 'Zwrócono kartę', `${ym}: ${comment}`);
-      } else fail('Nieznana operacja.');
+  async function approveCard({ me, body, params }) {
+    const ym = month(params[0]), cells = readCells(body, ym), on = body.approved === true;
+    return db.tx(async () => {
+      const { user, own, approve } = await access(me, body.user);
+      if (own) fail('Własne godziny musi zaakceptować inna osoba.', 403);
+      const before = await currentHours(user.id, ym);
+      for (const c of cells) {
+        if (!approve.includes(c.department_id)) fail('Nie akceptujesz godzin w tej szkole.', 403);
+        const now = before.get(cellKey(c));
+        // Akceptujemy dokładnie to, co było widać na ekranie.
+        if (!now || now.p !== c.p || now.d !== c.d) fail(STALE, 409);
+      }
+      await db.run(`UPDATE hours SET approved_by = ?, approved_at = ? WHERE user_id = ? AND date BETWEEN ? AND ? AND date || '|' || department_id IN (SELECT value FROM json_each(?))`,
+        on ? me.id : null, on ? Date.now() : null, user.id, `${ym}-01`, `${ym}-31`, JSON.stringify(cells.map(cellKey)));
+      await audit(me.id, user.id, on ? 'Zaakceptowano godziny' : 'Cofnięto akceptację', `${ym}, pola: ${cells.length}`);
       return { ok: true };
     });
+  }
+
+  // Cały miesiąc dla raportu. JSON składa baza, a sumy i plik Excel przeglądarka,
+  // więc serwer nie przekracza darmowego limitu czasu nawet przy setkach osób.
+  async function report({ me, params }) {
+    const ym = month(params[0]), all = me.role === 'admin', mine = await approves(me.id), schools = await departments();
+    if (!all && !mine.length) fail('Raport jest dostępny dla osób akceptujących i administratora.', 403);
+    const scope = all ? '' : ' AND h.department_id IN (SELECT value FROM json_each(?))', args = [`${ym}-01`, `${ym}-31`, ...(all ? [] : [JSON.stringify(mine)])];
+    const rows = await db.get(`SELECT json_group_array(json_array(h.user_id, h.date, h.department_id, h.p, h.d, a.name, h.approved_at)) j FROM hours h LEFT JOIN users a ON a.id = h.approved_by WHERE h.date BETWEEN ? AND ?${scope}`, ...args);
+    const people = await db.get(`SELECT json_group_array(json_array(u.id, u.login, COALESCE(s.first_name, u.name), COALESCE(s.last_name, ''), COALESCE(s.email, ''), s.pensum, u.blocked_at IS NOT NULL)) j
+      FROM users u LEFT JOIN staff s ON s.user_id = u.id WHERE ${all ? '1 = 1 OR ' : ''}u.id IN (SELECT h.user_id FROM hours h WHERE h.date BETWEEN ? AND ?${scope})`, ...args);
+    const head = JSON.stringify({ month: ym, schools, approve: mine, full: all || schools.every(s => !s.active || mine.includes(s.id)), locked: await lockedDays(ym) });
+    return { raw: `${head.slice(0, -1)},"people":${people.j},"rows":${rows.j}}` };
   }
 
   // ---------- panel administratora ----------
 
-  async function team({ params }) {
-    const ym = month(params[0]), now = T.today(), none = new Map();
-    const perUser = new Map();
-    for (const e of (await db.all('SELECT user_id, date, kind, start_ts, end_ts, end, minutes FROM entries WHERE date BETWEEN ? AND ? ORDER BY date, start_ts', T.addDays(`${ym}-01`, -1), `${ym}-31`))) {
-      if (!perUser.has(e.user_id)) perUser.set(e.user_id, new Map());
-      const days = perUser.get(e.user_id);
-      days.has(e.date) ? days.get(e.date).push(e) : days.set(e.date, [e]);
-    }
-    const statuses = new Map((await db.all('SELECT user_id, status FROM months WHERE month = ?', ym)).map(m => [m.user_id, m.status]));
-    const rows = (await db.all('SELECT id, name, position, daily_norm, start_date, blocked_at FROM users WHERE start_date <= ? ORDER BY name COLLATE NOCASE', `${ym}-31`))
-      .map(u => ({ id: u.id, name: u.name, position: u.position, blocked: !!u.blocked_at, status: statuses.get(u.id) || 'open', ...summarize(u, ym, perUser.get(u.id) || none, now) }))
-      .filter(r => !r.blocked || r.work || r.absence);
-    const present = await db.all(`SELECT u.id, u.name, e.date, e.start, p.name project FROM entries e JOIN users u ON u.id = e.user_id LEFT JOIN projects p ON p.id = e.project_id WHERE e.kind = 'praca' AND e.end IS NULL ORDER BY e.start_ts`);
-    const away = await db.all(`SELECT DISTINCT u.id, u.name FROM entries e JOIN users u ON u.id = e.user_id WHERE e.kind <> 'praca' AND e.date = ? AND u.blocked_at IS NULL ORDER BY u.name`, T.today());
-    return { month: ym, today: T.today(), rows, present, away };
-  }
-
-  const listUsers = async () => await db.all(`SELECT u.id, u.login, u.name, u.position, u.role, u.daily_norm, u.start_date, u.must_change, u.blocked_at, u.blocked_reason,
+  const listUsers = () => db.all(`SELECT u.id, u.login, u.name, u.role, u.must_change, u.blocked_at, u.blocked_reason, s.first_name, s.last_name, COALESCE(s.email,'') email, s.pensum,
     (SELECT MAX(at) FROM logins l WHERE l.user_id = u.id AND l.result = 'ok') last_login,
-    (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.seen_at > ? AND s.created_at > ?) sessions
-    FROM users u ORDER BY u.blocked_at IS NOT NULL, u.name COLLATE NOCASE`, Date.now() - SESSION_IDLE, Date.now() - SESSION_MAX);
+    (SELECT COUNT(*) FROM sessions x WHERE x.user_id = u.id AND x.seen_at > ? AND x.created_at > ?) sessions,
+    (SELECT group_concat(department_id) FROM approvers p WHERE p.user_id = u.id) approves
+    FROM users u LEFT JOIN staff s ON s.user_id = u.id ORDER BY u.blocked_at IS NOT NULL, COALESCE(s.last_name, u.name) COLLATE NOCASE, u.name COLLATE NOCASE`, Date.now() - SESSION_IDLE, Date.now() - SESSION_MAX);
 
-  function readUser(body) {
-    const login = need(body.login, 40, 'Login');
-    if (!/^[\p{L}\d._@+-]{3,40}$/u.test(login)) fail('Login: od 3 do 40 znaków, bez spacji.');
-    if (!['pracownik', 'admin'].includes(body.role)) fail('Wybierz uprawnienia.');
-    const norm = Number(body.daily_norm);
-    if (!Number.isInteger(norm) || norm < 30 || norm > 480) fail('Norma dzienna musi mieścić się między 0,5 a 8 godzin.');
-    if (!T.isDate(body.start_date)) fail('Podaj datę rozpoczęcia pracy.');
-    return { login, name: need(body.name, 100, 'Imię i nazwisko'), position: text(body.position, 100, 'Stanowisko'), role: body.role, daily_norm: norm, start_date: body.start_date };
+  function readPerson(b) {
+    const login = need(b?.login, 40, 'Nazwa użytkownika').toLowerCase();
+    if (!/^[\p{L}\d._@+-]{3,40}$/u.test(login)) fail(`Nazwa użytkownika „${login}”: od 3 do 40 znaków, bez spacji.`);
+    const first_name = need(b.first_name, 60, 'Imię'), last_name = need(b.last_name, 60, 'Nazwisko');
+    const pensum = b.pensum === null || b.pensum === undefined || b.pensum === '' ? null : Number(b.pensum);
+    if (pensum !== null && !(pensum > 0 && pensum <= 60)) fail(`${login}: norma tygodniowa musi mieścić się między 0 a 60 godzin.`);
+    return { login, first_name, last_name, name: `${first_name} ${last_name}`, email: text(b.email, 120, 'Adres e-mail'), pensum };
   }
-  const uniqueLogin = async (login, id = 0) => { if ((await db.get('SELECT 1 FROM users WHERE login = ? AND id <> ?', login, id))) fail('Ten login jest już zajęty.', 409); };
+  const readRole = r => ['pracownik', 'admin'].includes(r) ? r : fail('Wybierz uprawnienia.');
+  const uniqueLogin = async (login, id = 0) => { if (await db.get('SELECT 1 FROM users WHERE login = ? AND id <> ?', login, id)) fail('Ta nazwa użytkownika jest już zajęta.', 409); };
+  const saveStaff = (id, u) => db.run(`INSERT INTO staff (user_id,first_name,last_name,email,pensum) VALUES (?,?,?,?,?) ON CONFLICT (user_id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, pensum = excluded.pensum`, id, u.first_name, u.last_name, u.email, u.pensum);
+  async function saveApprovals(id, list) {
+    if (!Array.isArray(list)) return;
+    await db.run('DELETE FROM approvers WHERE user_id = ?', id);
+    await db.run('INSERT INTO approvers SELECT ?, id FROM departments WHERE id IN (SELECT value FROM json_each(?))', id, JSON.stringify(list.map(Number)));
+  }
 
   // Hasło tymczasowe losuje przeglądarka administratora; serwer go nie zna.
   async function createUser({ me, body }) {
-    const u = readUser(body), hash = await readCredentials(body);
-    return await db.tx(async () => {
+    const u = readPerson(body), role = readRole(body.role), hash = await readCredentials(body);
+    return db.tx(async () => {
       await uniqueLogin(u.login);
       const id = (await db.get('SELECT MAX(id) + 1 id FROM users')).id;
-      await db.run('INSERT INTO users (id,login,name,position,role,daily_norm,start_date,pass_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?)', id, u.login, u.name, u.position, u.role, u.daily_norm, u.start_date, hash, Date.now());
-      await audit(me.id, id, 'Dodano użytkownika', `${u.login}, ${u.role}`);
+      await db.run('INSERT INTO users (id,login,name,role,start_date,pass_hash,created_at) VALUES (?,?,?,?,?,?,?)', id, u.login, u.name, role, T.today(), hash, Date.now());
+      await saveStaff(id, u);
+      await saveApprovals(id, body.approves);
+      for (const q of APPLY_RULES) await db.run(q);
+      await audit(me.id, id, 'Dodano użytkownika', `${u.login}, ${role}`);
       return { id, login: u.login };
     });
   }
 
   async function updateUser({ me, body, params }) {
-    return await db.tx(async () => {
-      const old = await getUser(params[0]), u = readUser(body);
+    return db.tx(async () => {
+      const old = await getUser(params[0]), u = readPerson(body), role = readRole(body.role);
+      const staff = await db.get('SELECT * FROM staff WHERE user_id = ?', old.id), had = (await approves(old.id)).join();
       await uniqueLogin(u.login, old.id);
-      if (old.id === me.id && u.role !== 'admin') fail('Nie możesz odebrać uprawnień samemu sobie.', 409);
-      const changed = Object.keys(u).filter(k => u[k] !== old[k]);
-      if (!changed.length) return { ok: true };
-      await db.run('UPDATE users SET login=?,name=?,position=?,role=?,daily_norm=?,start_date=? WHERE id=?', u.login, u.name, u.position, u.role, u.daily_norm, u.start_date, old.id);
-      const labels = { login: 'login', name: 'imię i nazwisko', position: 'stanowisko', role: 'uprawnienia', daily_norm: 'norma dzienna (min)', start_date: 'początek pracy' };
-      await audit(me.id, old.id, 'Zmieniono dane użytkownika', changed.map(k => `${labels[k]}: ${old[k] || 'brak'} na ${u[k] || 'brak'}`).join('; '));
+      if (old.id === me.id && role !== 'admin') fail('Nie możesz odebrać uprawnień samemu sobie.', 409);
+      await db.run('UPDATE users SET login = ?, name = ?, role = ? WHERE id = ?', u.login, u.name, role, old.id);
+      await saveStaff(old.id, u);
+      await saveApprovals(old.id, body.approves);
+      const diff = [['login', old.login, u.login], ['imię i nazwisko', old.name, u.name], ['uprawnienia', old.role, role], ['e-mail', staff?.email, u.email], ['norma', staff?.pensum, u.pensum]]
+        .filter(([, a, b]) => (a ?? '') !== (b ?? '')).map(([k, a, b]) => `${k}: ${a || 'brak'} na ${b || 'brak'}`);
+      if (Array.isArray(body.approves) && had !== [...body.approves].map(Number).sort((a, b) => a - b).join()) diff.push('szkoły do akceptacji');
+      if (diff.length) await audit(me.id, old.id, 'Zmieniono dane użytkownika', diff.join('; '));
       return { ok: true };
+    });
+  }
+
+  // Wczytywanie z Excela, porcjami. Istniejącym kontom zmienia dane, nie hasła.
+  async function importUsers({ me, body }) {
+    if (!Array.isArray(body.users) || !body.users.length || body.users.length > 50) fail('Nieprawidłowa porcja danych.');
+    const people = [];
+    for (const b of body.users) people.push({ ...readPerson(b), hash: b.key ? await readCredentials(b) : null });
+    const json = JSON.stringify(people);
+    if (new Set(people.map(p => p.login)).size !== people.length) fail('W pliku powtarzają się nazwy użytkowników.');
+    return db.tx(async () => {
+      const known = new Set((await db.all('SELECT login FROM users WHERE login IN (SELECT json_extract(value, \'$.login\') FROM json_each(?))', json)).map(r => r.login.toLowerCase()));
+      const fresh = people.filter(p => !known.has(p.login)), bare = fresh.find(p => !p.hash);
+      if (bare) fail(`${bare.login}: brakuje hasła tymczasowego. Odśwież stronę i wczytaj plik ponownie.`, 409);
+      const f = c => `json_extract(value,'$.${c}')`;
+      if (fresh.length) await db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,created_at) SELECT ${f('login')}, ${f('name')}, 'pracownik', ?, ${f('hash')}, ? FROM json_each(?)`, T.today(), Date.now(), JSON.stringify(fresh));
+      if (known.size) await db.run(`UPDATE users SET name = (SELECT ${f('name')} FROM json_each(?) WHERE ${f('login')} = lower(users.login)) WHERE lower(login) IN (SELECT ${f('login')} FROM json_each(?))`, json, json);
+      await db.run(`INSERT INTO staff (user_id,first_name,last_name,email,pensum) SELECT u.id, ${f('first_name')}, ${f('last_name')}, ${f('email')}, ${f('pensum')} FROM json_each(?) JOIN users u ON lower(u.login) = ${f('login')} WHERE true
+        ON CONFLICT (user_id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, pensum = excluded.pensum`, json);
+      for (const q of APPLY_RULES) await db.run(q);
+      await audit(me.id, null, 'Wczytano użytkowników z pliku', `nowe: ${fresh.length}, zaktualizowane: ${known.size}`);
+      return { created: fresh.map(p => p.login), updated: known.size };
     });
   }
 
@@ -477,54 +387,46 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     return [`FROM logins l LEFT JOIN users u ON u.id = l.user_id WHERE ${where.join(' AND ')}`, args];
   }
   async function listLogins({ query }) {
-    const [sql, args] = loginFilter(query), page = Math.max(0, parseInt(query.get('page')) || 0);
+    const [sql, args] = loginFilter(query), page = Math.max(0, parseInt(query.get('page')) || 0), limit = query.get('all') ? 5000 : 50;
     return {
-      rows: (await db.all(`SELECT l.*, u.name ${sql} ORDER BY l.at DESC, l.id DESC LIMIT 50 OFFSET ${page * 50}`, ...args)),
+      rows: (await db.all(`SELECT l.*, u.name ${sql} ORDER BY l.at DESC, l.id DESC LIMIT ${limit} OFFSET ${page * limit}`, ...args)),
       total: (await db.get(`SELECT COUNT(*) n ${sql}`, ...args)).n, page,
       sessions: (await db.all(`SELECT s.id, s.user_id, u.name, s.created_at, s.seen_at, s.ip, s.ua FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.seen_at > ? AND s.created_at > ? ORDER BY s.seen_at DESC`, Date.now() - SESSION_IDLE, Date.now() - SESSION_MAX)),
       keep_days: LOGIN_LOG_DAYS,
     };
   }
 
-  // Średnik i przecinek dziesiętny: tak otwiera to polski Excel. Apostrof
-  // przed znakiem formuły chroni przed wykonaniem treści wpisanej przez użytkownika.
-  const csv = (name, rows) => ({ csv: '\ufeff' + rows.map(r => r.map(v => {
-    let s = typeof v === 'number' ? String(v).replace('.', ',') : String(v ?? '');
-    if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-    return `"${s.replaceAll('"', '""')}"`;
-  }).join(';')).join('\r\n'), name });
-  const hours = m => Math.round(m / 60 * 100) / 100;
-  const stamp = ts => `${T.dateOf(ts)} ${T.timeOf(ts)}`;
-
-  async function exportMonth({ me, params }) {
-    const ym = month(params[0]);
-    const rows = await db.all(`SELECT u.name, u.login, e.*, p.name project, COALESCE(m.status,'open') status FROM entries e JOIN users u ON u.id = e.user_id
-      LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN months m ON m.user_id = u.id AND m.month = ? WHERE e.date BETWEEN ? AND ? ORDER BY u.name COLLATE NOCASE, e.date, e.start_ts`, ym, ym + '-01', ym + '-31');
-    await audit(me.id, null, 'Pobrano zestawienie godzin', ym);
-    return csv(`godziny-${ym}.csv`, [['Pracownik', 'Login', 'Data', 'Rodzaj', 'Od', 'Do', 'Przerwa niewliczana (min)', 'Godziny', 'Projekt', 'Uwagi', 'Status karty'],
-      ...rows.map(r => [r.name, r.login, r.date, KINDS[r.kind], r.start, r.end, r.break_min, hours(r.minutes), r.project, r.note, STATUSES[r.status]])]);
-  }
-  async function exportLogins({ me, query }) {
-    const [sql, args] = loginFilter(query);
-    await audit(me.id, null, 'Pobrano historię logowań');
-    return csv(`logowania-${T.today()}.csv`, [['Czas', 'Użytkownik', 'Login', 'Wynik', 'Adres IP', 'Urządzenie'],
-      ...(await db.all(`SELECT l.*, u.name ${sql} ORDER BY l.at DESC, l.id DESC`, ...args)).map(r => [stamp(r.at), r.name, r.login, RESULTS[r.result], r.ip, r.ua])]);
-  }
-
-  const projects = async () => await db.all('SELECT * FROM projects ORDER BY active DESC, name COLLATE NOCASE');
-  async function saveProject({ me, body, params }) {
-    const name = need(body.name, 100, 'Nazwa projektu'), id = Number(params?.[0]) || 0;
-    if ((await db.get('SELECT 1 FROM projects WHERE name = ? AND id <> ?', name, id))) fail('Projekt o tej nazwie już istnieje.', 409);
+  async function saveSchool({ me, body, params }) {
+    const name = need(body.name, 60, 'Nazwa szkoły'), id = Number(params?.[0]) || 0;
+    if (await db.get('SELECT 1 FROM departments WHERE name = ? AND id <> ?', name, id)) fail('Szkoła o tej nazwie już jest na liście.', 409);
     if (id) {
-      if (!(await db.run('UPDATE projects SET name = ?, active = ? WHERE id = ?', name, body.active ? 1 : 0, id)).changes) fail('Nie ma takiego projektu.', 404);
-    } else await db.run('INSERT INTO projects (name) VALUES (?)', name);
-    await audit(me.id, null, id ? 'Zmieniono projekt' : 'Dodano projekt', name + (id && !body.active ? ' (ukryty)' : ''));
+      if (!(await db.run('UPDATE departments SET name = ?, active = ? WHERE id = ?', name, body.active ? 1 : 0, id)).changes) fail('Nie ma takiej szkoły.', 404);
+    } else await db.run('INSERT INTO departments (name) VALUES (?)', name);
+    await audit(me.id, null, id ? 'Zmieniono szkołę' : 'Dodano szkołę', name + (id && !body.active ? ' (ukryta)' : ''));
+    return { ok: true };
+  }
+  // Przy szkole widać, kto akceptuje, i loginy z paczki, które czekają na założenie konta.
+  const listSchools = () => db.all(`SELECT d.*, (SELECT group_concat(u.name, ', ') FROM approvers a JOIN users u ON u.id = a.user_id WHERE a.department_id = d.id AND u.blocked_at IS NULL) approvers,
+    (SELECT group_concat(login, ', ') FROM approver_rules r WHERE r.department_id = d.id) waiting FROM departments d ORDER BY d.id`);
+  const listClosures = () => db.all('SELECT * FROM closures ORDER BY date_from');
+  async function addClosure({ me, body }) {
+    const name = need(body.name, 100, 'Powód'), from = body.date_from, to = body.date_to || from;
+    if (!T.isDate(from) || !T.isDate(to) || to < from) fail('Data końcowa musi być taka sama lub późniejsza niż początkowa.');
+    if (to > T.addDays(from, 100)) fail('Jedna przerwa może trwać najwyżej 100 dni.');
+    await db.run('INSERT INTO closures (date_from,date_to,name) VALUES (?,?,?)', from, to, name);
+    await audit(me.id, null, 'Dodano dni wolne', `${from} do ${to}: ${name}`);
+    return { ok: true };
+  }
+  async function deleteClosure({ me, params }) {
+    const c = await db.get('SELECT * FROM closures WHERE id = ?', Number(params[0])) || fail('Tych dni wolnych już nie ma.', 404);
+    await db.run('DELETE FROM closures WHERE id = ?', c.id);
+    await audit(me.id, null, 'Usunięto dni wolne', `${c.date_from} do ${c.date_to}: ${c.name}`);
     return { ok: true };
   }
   async function saveCompany({ me, body }) {
-    const name = need(body.company, 100, 'Nazwa firmy');
+    const name = need(body.company, 100, 'Nazwa szkoły lub zespołu');
     await db.run(`UPDATE settings SET value = ? WHERE key = 'company'`, name);
-    await audit(me.id, null, 'Zmieniono nazwę firmy', name);
+    await audit(me.id, null, 'Zmieniono nazwę', name);
     return { ok: true };
   }
   const listAudit = async ({ query }) => {
@@ -542,16 +444,11 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     ['GET', '/api/me', 'pending', async ({ me }) => (await profile(me))],
     ['POST', '/api/password', 'pending', changePassword],
     ['POST', '/api/logout', 'pending', async ({ me }) => { await db.run('DELETE FROM sessions WHERE id = ?', me.sid); return { ok: true, cookie: '' }; }],
-    ['GET', '/api/month/([\\d-]+)', 'user', async ({ me, params, query }) => ({ ...(await monthData((await subject(me, query.get('user'))), month(params[0]))), projects: (await projects()) })],
-    ['GET', '/api/punch', 'user', async ({ me }) => ({ open: (await openEntry(me.id)) || null, last_project: (await db.get(`SELECT project_id FROM entries WHERE user_id = ? AND kind = 'praca' ORDER BY start_ts DESC LIMIT 1`, me.id))?.project_id ?? null, now: Date.now() })],
-    ['POST', '/api/punch', 'user', punch],
-    ['POST', '/api/entries', 'user', addEntry],
-    ['PUT', '/api/entries/(\\d+)', 'user', editEntry],
-    ['DELETE', '/api/entries/(\\d+)', 'user', deleteEntry],
-    ['POST', '/api/month/([\\d-]+)/submit', 'user', submitMonth],
-    ['GET', '/api/admin/team/([\\d-]+)', 'admin', team],
-    ['POST', '/api/admin/month/([\\d-]+)', 'admin', decideMonth],
-    ['GET', '/api/admin/month/([\\d-]+)/csv', 'admin', exportMonth],
+    ['GET', '/api/card/([\\d-]+)', 'user', getCard],
+    ['PUT', '/api/card/([\\d-]+)', 'user', saveCard],
+    ['POST', '/api/card/([\\d-]+)/approve', 'user', approveCard],
+    ['GET', '/api/report/([\\d-]+)', 'user', report],
+    ['POST', '/api/admin/import', 'admin', importUsers],
     ['GET', '/api/admin/users', 'admin', listUsers],
     ['POST', '/api/admin/users', 'admin', createUser],
     ['PUT', '/api/admin/users/(\\d+)', 'admin', updateUser],
@@ -560,10 +457,12 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     ['POST', '/api/admin/users/(\\d+)/reset', 'admin', resetPassword],
     ['POST', '/api/admin/users/(\\d+)/logout', 'admin', endSessions],
     ['GET', '/api/admin/logins', 'admin', listLogins],
-    ['GET', '/api/admin/logins/csv', 'admin', exportLogins],
-    ['GET', '/api/admin/projects', 'admin', projects],
-    ['POST', '/api/admin/projects', 'admin', saveProject],
-    ['PUT', '/api/admin/projects/(\\d+)', 'admin', saveProject],
+    ['GET', '/api/admin/schools', 'admin', () => listSchools()],
+    ['POST', '/api/admin/schools', 'admin', saveSchool],
+    ['PUT', '/api/admin/schools/(\\d+)', 'admin', saveSchool],
+    ['GET', '/api/admin/closures', 'admin', () => listClosures()],
+    ['POST', '/api/admin/closures', 'admin', addClosure],
+    ['DELETE', '/api/admin/closures/(\\d+)', 'admin', deleteClosure],
     ['PUT', '/api/admin/company', 'admin', saveCompany],
     ['GET', '/api/admin/audit', 'admin', listAudit],
   ].map(([method, path, access, fn]) => ({ method, re: new RegExp(`^${path}$`), access, fn }));
@@ -591,7 +490,7 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
         if (route.access !== 'public') await authorize();
       }
       const out = await route.fn(ctx);
-      if (out?.csv !== undefined) return { status: 200, body: out.csv, headers: { ...headers, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${out.name}"` } };
+      if (out?.raw !== undefined) return { status: 200, headers, body: out.raw };
       let data = out;
       if (out?.cookie !== undefined) {
         const { cookie, ...rest } = out;
@@ -609,7 +508,7 @@ export function createApp({ raw, setupCode, loginLogDays = 365 }) {
     const decoder = new TextDecoder();
     let size = 0, raw = '';
     for await (const c of stream || []) {
-      if ((size += c.length) > 32_768) fail('Za duże żądanie.', 413);
+      if ((size += c.length) > 65_536) fail('Za duże żądanie.', 413);
       raw += decoder.decode(c, { stream: true });
     }
     return raw + decoder.decode();

@@ -30,14 +30,6 @@ export const addDays = (date, n) => {
 
 export const isDate = s => typeof s === 'string' && /^\d{4}-\d\d-\d\d$/.test(s) && addDays(s, 0) === s;
 export const isMonth = s => typeof s === 'string' && /^20\d\d-(0[1-9]|1[0-2])$/.test(s);
-export const isTime = s => typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
-export const weekday = date => new Date(`${date}T00:00Z`).getUTCDay();
-
-// Początek i koniec jako znaczniki czasu. Koniec wcześniejszy od początku
-// oznacza następny dzień; zmiana czasu letniego liczy się prawidłowo.
-export function span(date, start, end) {
-  return [at(date, start), at(end < start ? addDays(date, 1) : date, end)];
-}
 
 function easter(y) {
   const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = b >> 2, e = b % 4;
@@ -73,32 +65,8 @@ export function holidays(year) {
   return map;
 }
 export const holiday = date => holidays(Number(date.slice(0, 4)))[date] || null;
-export const isWorkday = date => ![0, 6].includes(weekday(date)) && !holiday(date);
 
 export function monthDays(ym) {
   const [y, m] = ym.split('-').map(Number);
   return Array.from({ length: new Date(Date.UTC(y, m, 0)).getUTCDate() }, (_, i) => `${ym}-${pad(i + 1)}`);
-}
-
-// Kalendarz miesiąca liczymy raz i pamiętamy: przy zestawieniu zespołu ten sam
-// miesiąc jest potrzebny dla każdej osoby.
-const months = new Map();
-export function calendar(ym) {
-  if (!months.has(ym)) {
-    if (months.size > 48) months.clear();
-    months.set(ym, monthDays(ym).map(date => {
-      const w = weekday(date), off = holiday(date);
-      // Art. 130 § 1–2 k.p. (Dz.U. 2026 poz. 1245): dni od poniedziałku do piątku,
-      // minus jeden za każde święto w innym dniu niż niedziela (także w sobotę).
-      const counts = (w >= 1 && w <= 5 ? 1 : 0) - (w !== 0 && off ? 1 : 0);
-      return { date, weekday: w, holiday: off, workday: isWorkday(date), counts };
-    }));
-  }
-  return months.get(ym);
-}
-
-export function monthNorm(ym, daily, from = '') {
-  let days = 0;
-  for (const d of calendar(ym)) if (d.date >= from) days += d.counts;
-  return Math.max(0, days) * daily;
 }
