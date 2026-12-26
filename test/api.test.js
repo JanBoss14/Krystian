@@ -23,7 +23,7 @@ async function setup(t, seed = true) {
       return { status: r.status, data: r.headers.get('content-type').includes('json') ? JSON.parse(raw) : raw };
     };
   };
-  const hash = storeKey(cred.salt, cred.key);
+  const hash = await storeKey(cred.salt, cred.key);
   if (seed) app.db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES ('admin','Administrator','admin',?,?,0,0)`, T.today(), hash);
   const add = (login, role = 'pracownik') => Number(app.db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,must_change,created_at) VALUES (?,?,?,'2024-01-01',?,0,0)`, login, login, role, hash).lastInsertRowid);
   const as = async login => { const c = client(); assert.equal((await c('POST', '/login', { login, key: cred.key })).status, 200); return c; };
@@ -129,6 +129,16 @@ test('pierwsze uruchomienie wymaga kodu i działa tylko raz', async t => {
   assert.equal((await c('GET', '/admin/users')).status, 200);
   assert.equal((await client()('POST', '/setup', { ...who, code: CODE })).status, 409);
   assert.equal((await c('GET', '/info')).data.setup, false);
+});
+
+test('jednoczesne odbicia i wpisy nie tworzą duplikatów', async t => {
+  const { app, add, as } = await setup(t);
+  add('anna');
+  const anna = await as('anna'), many = f => Promise.all(Array.from({ length: 6 }, f)).then(r => r.filter(x => x.status === 200).length);
+  assert.equal(await many(() => anna('POST', '/punch', { action: 'in' })), 1);
+  assert.equal(await many(() => anna('POST', '/entries', work('2026-11-02'))), 1);
+  assert.equal(await many(() => anna('POST', '/entries', { kind: 'urlop', date: '2026-11-03' })), 1);
+  assert.equal(app.db.get('SELECT COUNT(*) n FROM entries').n, 3);
 });
 
 test('wpisy: nakładanie, noc, przerwa, odpoczynek, nieobecność', async t => {

@@ -3,7 +3,6 @@
   "name": "karta-godzin",
   "main": "server/worker.js",
   "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["nodejs_compat"],
   "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "durable_objects": { "bindings": [{ "name": "KARTA", "class_name": "KartaGodzin" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["KartaGodzin"] }],

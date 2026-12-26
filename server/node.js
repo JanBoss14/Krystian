@@ -4,6 +4,7 @@ import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { openDb } from './db-node.js';
+import { prepare } from './session.js';
 import { setZone } from './time.js';
 import { newToken } from './auth.js';
 
@@ -26,16 +27,14 @@ const SECURITY = [...readFileSync(PUBLIC + '_headers', 'utf8').matchAll(/^ +([\w
 export async function createServer({ dbFile, setupCode = newToken().slice(0, 16), trustProxy = false, secureCookie = false, timeZone, ...options }) {
   setZone(timeZone);
   const db = openDb(dbFile), files = loadStatic();
-  const app = await createApp({ db, setupCode, ...options });
-  const timer = setInterval(app.cleanup, 3_600_000);
-  timer.unref();
+  await prepare(db);
 
   async function handle(req, res) {
     for (const [k, v] of SECURITY) res.setHeader(k, v);
     const url = new URL(req.url, 'http://x'), h = req.headers;
     if (url.pathname.startsWith('/api/')) {
       const forwarded = trustProxy ? String(h['x-forwarded-for'] || '').split(',').at(-1).trim() : '';
-      const r = await app.api({
+      const r = await createApp({ raw: db, setupCode, ...options })({
         method: req.method, path: url.pathname, query: url.searchParams, cookie: h.cookie, site: h['sec-fetch-site'], type: h['content-type'] || '', body: () => req,
         ip: (forwarded || req.socket.remoteAddress || '').replace(/^::ffff:/, ''), ua: h['user-agent'] || '',
         secure: secureCookie || (trustProxy && h['x-forwarded-proto'] === 'https'),
@@ -53,5 +52,5 @@ export async function createServer({ dbFile, setupCode = newToken().slice(0, 16)
     if (!res.headersSent) res.writeHead(400);
     res.end();
   }));
-  return { server, db, setupCode: app.needsSetup ? setupCode : null, close() { clearInterval(timer); server.close(); db.close(); } };
+  return { server, db, setupCode: db.get('SELECT 1 FROM users LIMIT 1') ? null : setupCode, close() { server.close(); db.close(); } };
 }

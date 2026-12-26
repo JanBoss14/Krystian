@@ -75,7 +75,8 @@ function runClock() {
 
 // ---------- logowanie ----------
 async function gate(message = '') {
-  const { company, setup } = await api('GET', '/info').catch(() => ({ company: '' }));
+  let company = '', setup = false;
+  try { ({ company, setup } = await api('GET', '/info')); } catch (e) { message = e.message; }
   if (setup) return firstRun();
   document.title = 'Logowanie, Karta godzin';
   app.innerHTML = html`<div class="gate"><main class="ticket">

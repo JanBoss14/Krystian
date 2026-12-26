@@ -1,6 +1,6 @@
 # Karta godzin
 
-Strona do raportowania godzin pracy z panelem administratora. Działa w Cloudflare (Workers z bazą SQLite w Durable Objects) albo na własnym serwerze z Node.js 22.13 lub nowszym.
+Strona do raportowania godzin pracy z panelem administratora. Działa w Cloudflare (Pages z bazą D1 albo Workers z Durable Objects) albo na własnym serwerze z Node.js 22.13 lub nowszym.
 
 ## Podgląd z przykładowymi danymi
 
@@ -11,6 +11,19 @@ npm run demo
 Otwórz http://localhost:3000. Loginy: `admin` (administrator) i `anna.kowalska` (pracownik), hasło `demo-karta-2026`. Każde uruchomienie tworzy dane od nowa w `data/demo.db`.
 
 ## Wdrożenie w Cloudflare
+
+### Najprościej: jeden plik ZIP w panelu
+
+Bez GitHuba, terminala i instalowania programów. `npm run paczka` tworzy zawartość pliku ZIP w `dist/strona` i wypisuje kod startowy (każda paczka ma własny).
+
+1. W panelu Cloudflare utwórz bazę D1 o dowolnej nazwie.
+2. Utwórz projekt **Pages** (nie Worker) i wgraj ZIP.
+3. W ustawieniach projektu dodaj Binding typu D1 o nazwie `DB`.
+4. Wgraj ten sam ZIP drugi raz, żeby podpięcie bazy zaczęło działać.
+
+Aktualizacja to wgranie nowego ZIP-a. Dane są w bazie D1, więc zostają. Region danych wybiera się przy tworzeniu bazy.
+
+### Inne sposoby
 
 Bez instalowania czegokolwiek (potrzebne konto Cloudflare i GitHub, repozytorium musi być publiczne):
 

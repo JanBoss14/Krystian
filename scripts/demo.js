@@ -9,7 +9,7 @@ const file = 'data/demo.db';
 for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true });
 const PASS = 'demo-karta-2026';
 const app = await createServer({ dbFile: file });
-const { db } = app, cred = await newCredentials(PASS), hash = storeKey(cred.salt, cred.key), now = Date.now(), today = T.today();
+const { db } = app, cred = await newCredentials(PASS), hash = await storeKey(cred.salt, cred.key), now = Date.now(), today = T.today();
 const thisMonth = today.slice(0, 7), prevMonth = T.addDays(`${thisMonth}-01`, -1).slice(0, 7);
 db.run(`UPDATE settings SET value = 'Firma Przykładowa' WHERE key = 'company'`);
 db.run(`INSERT INTO users (login,name,position,role,start_date,pass_hash,must_change,created_at) VALUES ('admin','Marta Zielińska','Kadry','admin','2023-02-01',?,0,?)`, hash, now);

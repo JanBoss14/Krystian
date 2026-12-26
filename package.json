@@ -12,9 +12,11 @@
     "demo": "node scripts/demo.js",
     "test": "node --test test/*.test.js",
     "dev:cloudflare": "wrangler dev --var DATA_REGION:none",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "paczka": "node scripts/paczka.mjs"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "wrangler": "^4.177.0"
   },
   "cloudflare": {
