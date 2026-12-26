@@ -1,27 +1,42 @@
 // Kalendarz i czas pracy. Wszystkie godziny liczymy w strefie firmy,
-// niezależnie od strefy ustawionej na serwerze.
-process.env.TZ = process.env.APP_TZ || 'Europe/Warsaw';
+// niezależnie od strefy serwera (w Cloudflare zawsze jest to UTC).
+let clock;
+export function setZone(timeZone = 'Europe/Warsaw') {
+  clock = new Intl.DateTimeFormat('en-GB', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+setZone();
 
 const pad = n => String(n).padStart(2, '0');
-export const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-export const hhmm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-export const today = () => iso(new Date());
+const local = ts => Object.fromEntries(clock.formatToParts(ts).map(p => [p.type, p.value]));
+export const dateOf = ts => { const p = local(ts); return `${p.year}-${p.month}-${p.day}`; };
+export const timeOf = ts => { const p = local(ts); return `${p.hour}:${p.minute}`; };
+export const today = () => dateOf(Date.now());
+
+// Data i godzina w strefie firmy jako znacznik czasu. Godzina powtórzona przy
+// zmianie czasu na zimowy oznacza jej pierwsze wystąpienie.
+const DAY = 86_400_000;
+const offset = ts => { const p = local(ts); return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ts / 1000) * 1000; };
+export function at(date, time) {
+  const utc = Date.parse(`${date}T${time}Z`), before = offset(utc - DAY), after = offset(utc + DAY);
+  const first = utc - before, second = utc - after;
+  return offset(first) === before || offset(second) !== after ? first : second;
+}
+
+// Same daty liczymy w UTC, bez udziału strefy.
 export const addDays = (date, n) => {
   const [y, m, d] = date.split('-').map(Number);
-  return iso(new Date(y, m - 1, d + n, 12));
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
 };
 
 export const isDate = s => typeof s === 'string' && /^\d{4}-\d\d-\d\d$/.test(s) && addDays(s, 0) === s;
 export const isMonth = s => typeof s === 'string' && /^20\d\d-(0[1-9]|1[0-2])$/.test(s);
 export const isTime = s => typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
-export const weekday = date => new Date(`${date}T12:00`).getDay();
+export const weekday = date => new Date(`${date}T00:00Z`).getUTCDay();
 
 // Początek i koniec jako znaczniki czasu. Koniec wcześniejszy od początku
 // oznacza następny dzień; zmiana czasu letniego liczy się prawidłowo.
 export function span(date, start, end) {
-  const from = new Date(`${date}T${start}`).getTime();
-  const to = new Date(`${end < start ? addDays(date, 1) : date}T${end}`).getTime();
-  return [from, to];
+  return [at(date, start), at(end < start ? addDays(date, 1) : date, end)];
 }
 
 function easter(y) {
@@ -62,7 +77,7 @@ export const isWorkday = date => ![0, 6].includes(weekday(date)) && !holiday(dat
 
 export function monthDays(ym) {
   const [y, m] = ym.split('-').map(Number);
-  return Array.from({ length: new Date(y, m, 0).getDate() }, (_, i) => `${ym}-${pad(i + 1)}`);
+  return Array.from({ length: new Date(Date.UTC(y, m, 0)).getUTCDate() }, (_, i) => `${ym}-${pad(i + 1)}`);
 }
 
 // Art. 130 § 1–2 k.p. (Dz.U. 2026 poz. 1245): dni od poniedziałku do piątku razy

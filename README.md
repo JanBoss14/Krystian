@@ -1,6 +1,6 @@
 # Karta godzin
 
-Strona do raportowania godzin pracy z panelem administratora. Działa na Node.js 22.13 lub nowszym i nie wymaga instalowania żadnych pakietów.
+Strona do raportowania godzin pracy z panelem administratora. Działa w Cloudflare (Workers z bazą SQLite w Durable Objects) albo na własnym serwerze z Node.js 22.13 lub nowszym.
 
 ## Podgląd z przykładowymi danymi
 
@@ -10,7 +10,33 @@ npm run demo
 
 Otwórz http://localhost:3000. Loginy: `admin` (administrator) i `anna.kowalska` (pracownik), hasło `demo-karta-2026`. Każde uruchomienie tworzy dane od nowa w `data/demo.db`.
 
-## Uruchomienie w firmie
+## Wdrożenie w Cloudflare
+
+Potrzebujesz konta Cloudflare i [Node.js](https://nodejs.org) 22.13 lub nowszego. W folderze projektu uruchom po kolei:
+
+```
+npm install
+npx wrangler login
+npm run deploy
+npx wrangler secret put ADMIN_PASSWORD
+```
+
+1. `wrangler login` otworzy przeglądarkę, żeby połączyć się z Twoim kontem.
+2. `npm run deploy` wyśle stronę i pokaże jej adres, na przykład `https://karta-godzin.twoja-nazwa.workers.dev`.
+3. Ostatnie polecenie zapyta o hasło pierwszego administratora. Wymyśl długie i nie używaj go nigdzie indziej. Bez tego kroku nikt się nie zaloguje.
+4. Wejdź na adres strony, zaloguj się jako `admin` i ustaw własne hasło. Sekret `ADMIN_PASSWORD` nie jest już wtedy używany.
+
+Własną domenę dodasz w panelu Cloudflare: Workers, `karta-godzin`, ustawienia domen. Kolejne wersje wysyłasz przez `npm run deploy`, dane zostają.
+
+**Plan:** zalecany jest płatny plan Workers. Bezpieczne sprawdzenie hasła zajęło w testach około 80 ms, a plan darmowy podaje limit 10 ms czasu procesora na żądanie, więc logowanie może tam kończyć się błędem 1102.
+
+**Dane w UE:** `DATA_REGION` w `wrangler.jsonc` ma wartość `eu`. Nie zmieniaj jej po starcie, bo aplikacja zacznie wtedy od pustej bazy. Nie zmieniaj też nazw `KartaGodzin` i `karta-godzin` ani nie usuwaj Workera, bo stracisz dostęp do danych.
+
+**Kopia zapasowa:** co miesiąc pobierz zestawienie godzin z zakładki Zespół. Osobnego przycisku pełnej kopii bazy nie ma.
+
+Próba na własnym komputerze: utwórz plik `.dev.vars` z linią `ADMIN_PASSWORD=...` i uruchom `npm run dev:cloudflare`.
+
+## Uruchomienie na własnym serwerze
 
 ```
 npm start
@@ -60,4 +86,7 @@ Sprawdzone 26.12.2026 w tekstach jednolitych z api.sejm.gov.pl: Kodeks pracy (Dz
 
 ```
 npm test
+node test/smoke.js http://localhost:8787 HASLO_ADMINA
 ```
+
+Drugie polecenie sprawdza działającą aplikację i tworzy w niej konta testowe, więc nie używaj go na prawdziwej bazie.

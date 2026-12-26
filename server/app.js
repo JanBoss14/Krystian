@@ -1,16 +1,10 @@
-import http from 'node:http';
-import { readFileSync, readdirSync } from 'node:fs';
-import { extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { Buffer } from 'node:buffer';
 import * as T from './time.js';
-import { openDb } from './db.js';
 import { hashPassword, verifyPassword, newToken, hashToken, tempPassword } from './auth.js';
 
-const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const SESSION_IDLE = 12 * HOUR, SESSION_MAX = 7 * DAY;
 const THROTTLE = 15 * MIN, TRIES_PER_LOGIN = 5, TRIES_PER_IP = 30;
-const LOGIN_LOG_DAYS = Number(process.env.LOGIN_LOG_DAYS) || 365;
 const MAX_PUNCH = 16 * HOUR, MIN_REST = 11 * HOUR;
 const KINDS = { praca: 'Praca', urlop: 'Urlop', chorobowe: 'Zwolnienie lekarskie', inna: 'Inna nieobecność' };
 const RESULTS = { ok: 'Zalogowano', wrong: 'Błędne hasło', unknown: 'Nieznany login', blocked: 'Konto zablokowane', throttled: 'Za dużo prób' };
@@ -28,25 +22,15 @@ const text = (v, max, label) => {
 const need = (v, max, label) => text(v, max, label) || fail(`Uzupełnij pole: ${label.toLowerCase()}.`);
 const hm = m => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
-function loadStatic() {
-  const files = new Map();
-  for (const f of readdirSync(PUBLIC, { recursive: true, withFileTypes: true })) {
-    if (!f.isFile()) continue;
-    const path = join(f.parentPath, f.name);
-    files.set('/' + path.slice(PUBLIC.length).replaceAll('\\', '/'), { body: readFileSync(path), type: TYPES[extname(f.name)] || 'application/octet-stream' });
-  }
-  files.set('/', files.get('/index.html'));
-  return files;
-}
-
-export async function createApp({ dbFile, adminPassword, trustProxy = false, secureCookie = false }) {
-  const db = openDb(dbFile);
-  const files = loadStatic();
+// Cała logika aplikacji, wspólna dla Node.js i Cloudflare. Adaptery (node.js,
+// worker.js) dostarczają bazę i zamieniają żądania HTTP na wywołania api().
+export async function createApp({ db, adminPassword, generateAdmin = false, loginLogDays = 365 }) {
+  const LOGIN_LOG_DAYS = loginLogDays;
   const dummyHash = await hashPassword(newToken());
   let firstAdmin = null;
 
-  if (!db.get('SELECT 1 FROM users LIMIT 1')) {
+  const empty = () => !db.get('SELECT 1 FROM users LIMIT 1');
+  if (empty() && (adminPassword || generateAdmin)) {
     firstAdmin = adminPassword || tempPassword();
     db.run(`INSERT INTO users (login,name,role,start_date,pass_hash,created_at) VALUES ('admin','Administrator','admin',?,?,?)`,
       T.today(), await hashPassword(firstAdmin), Date.now());
@@ -57,8 +41,6 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     db.run('DELETE FROM sessions WHERE created_at < ? OR seen_at < ?', Date.now() - SESSION_MAX, Date.now() - SESSION_IDLE);
   };
   cleanup();
-  const timer = setInterval(cleanup, HOUR);
-  timer.unref();
 
   const audit = (actor, target, action, detail = '') =>
     db.run('INSERT INTO audit (at,actor_id,target_id,action,detail) VALUES (?,?,?,?,?)', Date.now(), actor, target, action, detail);
@@ -72,6 +54,7 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     const name = typeof body.login === 'string' ? body.login.trim().slice(0, 60) : '';
     const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
     if (!name || !password) fail('Wpisz login i hasło.');
+    if (empty()) fail('Aplikacja czeka na konfigurację: ustaw sekret ADMIN_PASSWORD w Cloudflare.', 503);
     const user = db.get('SELECT * FROM users WHERE login = ?', name);
     // W polu loginu ludzie czasem wpisują hasło, więc nieznanych wartości nie zapisujemy w całości.
     const shown = user ? user.login : `${name.slice(0, 2)}•••`;
@@ -104,8 +87,8 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     return token;
   }
 
-  function currentSession(req) {
-    const token = /(?:^|;\s*)sid=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
+  function currentSession(cookie) {
+    const token = /(?:^|;\s*)sid=([\w-]+)/.exec(cookie || '')?.[1];
     if (!token) return null;
     const now = Date.now();
     const s = db.get(`SELECT s.id sid, s.created_at screated, s.seen_at, u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, hashToken(token));
@@ -294,22 +277,22 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
 
   function punch({ me, body }) {
     return db.tx(() => {
-      const now = new Date(Math.floor(Date.now() / MIN) * MIN), date = T.iso(now), time = T.hhmm(now), open = openEntry(me.id);
+      const now = Math.floor(Date.now() / MIN) * MIN, date = T.dateOf(now), time = T.timeOf(now), open = openEntry(me.id);
       if (body.action === 'in') {
         if (open) fail('Masz już odbite wejście. Najpierw odbij wyjście.', 409);
         if (date < me.start_date) fail('Zatrudnienie jeszcze się nie zaczęło.');
         assertEditable(me, me.id, date);
-        assertFree(me.id, now.getTime(), now.getTime() + 1);
-        insertEntry(me.id, { date, kind: 'praca', start: time, end: null, start_ts: now.getTime(), end_ts: null, break_min: 0, minutes: 0, project_id: projectId(body.project_id), note: '' });
+        assertFree(me.id, now, now + 1);
+        insertEntry(me.id, { date, kind: 'praca', start: time, end: null, start_ts: now, end_ts: null, break_min: 0, minutes: 0, project_id: projectId(body.project_id), note: '' });
         audit(me.id, me.id, 'Odbito wejście', `${date} ${time}`);
       } else if (body.action === 'out') {
         if (!open) fail('Nie ma odbitego wejścia.', 409);
         assertEditable(me, me.id, open.date);
-        const length = now.getTime() - open.start_ts;
+        const length = now - open.start_ts;
         if (length < MIN) fail('Od wejścia nie minęła jeszcze minuta.');
         if (length > MAX_PUNCH) fail(`Wejście z ${open.date} jest otwarte ponad 16 godzin. Otwórz ten dzień i wpisz godzinę wyjścia ręcznie.`, 409);
-        assertFree(me.id, open.start_ts, now.getTime(), open.id);
-        db.run('UPDATE entries SET end = ?, end_ts = ?, minutes = ?, updated_at = ? WHERE id = ?', time, now.getTime(), Math.round(length / MIN), Date.now(), open.id);
+        assertFree(me.id, open.start_ts, now, open.id);
+        db.run('UPDATE entries SET end = ?, end_ts = ?, minutes = ?, updated_at = ? WHERE id = ?', time, now, Math.round(length / MIN), Date.now(), open.id);
         audit(me.id, me.id, 'Odbito wyjście', `${date} ${time}`);
       } else fail('Nieznana operacja.');
       return { ok: true, time };
@@ -457,8 +440,8 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     const r = query.get('result');
     if (r === 'failed') where.push(`l.result <> 'ok'`);
     else if (Object.hasOwn(RESULTS, r)) { where.push('l.result = ?'); args.push(r); }
-    if (T.isDate(query.get('from'))) { where.push('l.at >= ?'); args.push(new Date(`${query.get('from')}T00:00`).getTime()); }
-    if (T.isDate(query.get('to'))) { where.push('l.at < ?'); args.push(new Date(`${T.addDays(query.get('to'), 1)}T00:00`).getTime()); }
+    if (T.isDate(query.get('from'))) { where.push('l.at >= ?'); args.push(T.at(query.get('from'), '00:00')); }
+    if (T.isDate(query.get('to'))) { where.push('l.at < ?'); args.push(T.at(T.addDays(query.get('to'), 1), '00:00')); }
     return [`FROM logins l LEFT JOIN users u ON u.id = l.user_id WHERE ${where.join(' AND ')}`, args];
   }
   function listLogins({ query }) {
@@ -479,7 +462,7 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     return `"${s.replaceAll('"', '""')}"`;
   }).join(';')).join('\r\n'), name });
   const hours = m => Math.round(m / 60 * 100) / 100;
-  const stamp = ts => `${T.iso(new Date(ts))} ${T.hhmm(new Date(ts))}`;
+  const stamp = ts => `${T.dateOf(ts)} ${T.timeOf(ts)}`;
 
   function exportMonth({ me, params }) {
     const ym = month(params[0]);
@@ -551,78 +534,59 @@ export async function createApp({ dbFile, adminPassword, trustProxy = false, sec
     ['GET', '/api/admin/audit', 'admin', listAudit],
   ].map(([method, path, access, fn]) => ({ method, re: new RegExp(`^${path}$`), access, fn }));
 
-  async function readBody(req) {
-    if (!/^application\/json\b/.test(req.headers['content-type'] || '')) fail('Wymagany format JSON.', 415);
-    const chunks = [];
-    let size = 0;
-    for await (const c of req) {
-      if ((size += c.length) > 32_768) fail('Za duże żądanie.', 413);
-      chunks.push(c);
-    }
+  // Żądanie: { method, path, query, cookie, site, type, ip, ua, secure, body() }.
+  // Odpowiedź: { status, headers, body }.
+  async function api(req) {
+    const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Type': 'application/json; charset=utf-8' };
     try {
-      const v = JSON.parse(Buffer.concat(chunks).toString() || '{}');
-      if (v && typeof v === 'object' && !Array.isArray(v)) return v;
-    } catch { /* niżej */ }
-    return fail('Nieprawidłowe dane.');
-  }
-
-  async function handle(req, res) {
-    res.setHeader('Content-Security-Policy', `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    const url = new URL(req.url, 'http://x');
-    if (!url.pathname.startsWith('/api/')) {
-      const f = files.get(url.pathname);
-      if (!f || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Nie ma takiej strony.'); }
-      res.writeHead(200, { 'Content-Type': f.type, 'Cache-Control': f.type === 'font/woff2' ? 'public, max-age=2592000' : 'no-cache' });
-      return res.end(req.method === 'HEAD' ? undefined : f.body);
-    }
-    res.setHeader('Cache-Control', 'no-store');
-    try {
-      const route = routes.find(r => r.method === req.method && r.re.test(url.pathname)) || fail('Nie ma takiego adresu.', 404);
+      const route = routes.find(r => r.method === req.method && r.re.test(req.path)) || fail('Nie ma takiego adresu.', 404);
       const write = req.method !== 'GET';
       // SameSite=Strict, JSON i ten nagłówek razem blokują żądania z obcych stron.
-      if (write && ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) fail('Niedozwolone źródło żądania.', 403);
-      const forwarded = trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').at(-1).trim() : '';
-      const ctx = { query: url.searchParams, params: route.re.exec(url.pathname).slice(1),
-        ip: (forwarded || req.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 45), ua: String(req.headers['user-agent'] || '').slice(0, 300) };
+      if (write && ['cross-site', 'same-site'].includes(req.site)) fail('Niedozwolone źródło żądania.', 403);
+      const ctx = { query: req.query, params: route.re.exec(req.path).slice(1), ip: req.ip.slice(0, 45), ua: req.ua.slice(0, 300) };
       const authorize = () => {
-        ctx.me = currentSession(req) || fail('Sesja wygasła. Zaloguj się ponownie.', 401);
+        ctx.me = currentSession(req.cookie) || fail('Sesja wygasła. Zaloguj się ponownie.', 401);
         if (route.access !== 'pending' && ctx.me.must_change) fail('Najpierw ustaw własne hasło.', 403);
         if (route.access === 'admin' && ctx.me.role !== 'admin') fail('Ta część jest tylko dla administratora.', 403);
       };
       if (route.access !== 'public') authorize();
       if (write) {
-        ctx.body = await readBody(req);
+        if (!/^application\/json\b/.test(req.type)) fail('Wymagany format JSON.', 415);
+        ctx.body = parse(await readLimited(req.body()));
         // Konto mogło zostać zablokowane, zanim dotarła treść żądania.
         if (route.access !== 'public') authorize();
       }
       const out = await route.fn(ctx);
-      if (out?.csv !== undefined) {
-        res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${out.name}"` });
-        return res.end(out.csv);
-      }
+      if (out?.csv !== undefined) return { status: 200, body: out.csv, headers: { ...headers, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${out.name}"` } };
       let data = out;
       if (out?.cookie !== undefined) {
         const { cookie, ...rest } = out;
         data = rest;
-        const secure = secureCookie || (trustProxy && req.headers['x-forwarded-proto'] === 'https');
-        res.setHeader('Set-Cookie', `sid=${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${cookie ? SESSION_MAX / 1000 : 0}${secure ? '; Secure' : ''}`);
+        headers['Set-Cookie'] = `sid=${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${cookie ? SESSION_MAX / 1000 : 0}${req.secure ? '; Secure' : ''}`;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(data));
+      return { status: 200, headers, body: JSON.stringify(data) };
     } catch (e) {
       if (!e.status) console.error(e);
-      if (res.headersSent) return res.end();
-      res.writeHead(e.status || 500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: e.status ? e.message : 'Coś się zepsuło po stronie serwera. Spróbuj ponownie za chwilę.' }));
+      return { status: e.status || 500, headers, body: JSON.stringify({ error: e.status ? e.message : 'Coś się zepsuło po stronie serwera. Spróbuj ponownie za chwilę.' }) };
     }
   }
 
-  const server = http.createServer((req, res) => handle(req, res).catch(e => {
-    if (!e.message?.includes('Invalid URL')) console.error(e);
-    if (!res.headersSent) res.writeHead(400);
-    res.end();
-  }));
-  return { server, db, firstAdmin, close() { clearInterval(timer); server.close(); db.close(); } };
+  async function readLimited(stream) {
+    const chunks = [];
+    let size = 0;
+    for await (const c of stream || []) {
+      if ((size += c.length) > 32_768) fail('Za duże żądanie.', 413);
+      chunks.push(c);
+    }
+    return Buffer.concat(chunks).toString();
+  }
+  function parse(raw) {
+    try {
+      const v = JSON.parse(raw || '{}');
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+    } catch { /* niżej */ }
+    return fail('Nieprawidłowe dane.');
+  }
+
+  return { api, cleanup, db, firstAdmin };
 }

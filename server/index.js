@@ -1,8 +1,10 @@
-import { createApp } from './app.js';
+import { createServer } from './node.js';
 
-const app = await createApp({
+const app = await createServer({
   dbFile: process.env.DB_FILE || 'data/karta.db',
   adminPassword: process.env.ADMIN_PASSWORD,
+  timeZone: process.env.APP_TZ,
+  loginLogDays: Number(process.env.LOGIN_LOG_DAYS) || 365,
   trustProxy: process.env.TRUST_PROXY === '1',
   secureCookie: process.env.COOKIE_SECURE === '1',
 });

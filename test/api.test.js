@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp } from '../server/app.js';
+import { createServer } from '../server/node.js';
 import * as T from '../server/time.js';
 import { hashPassword } from '../server/auth.js';
 
 const PASS = 'zielona-herbata-7';
 
 async function setup(t) {
-  const app = await createApp({ dbFile: ':memory:', adminPassword: 'start-start-1' });
+  const app = await createServer({ dbFile: ':memory:', adminPassword: 'start-start-1' });
   await new Promise(r => app.server.listen(0, r));
   t.after(() => app.close());
   const base = `http://127.0.0.1:${app.server.address().port}`;
@@ -44,6 +44,15 @@ test('zmiana czasu wpływa na długość nocnej zmiany', () => {
   assert.equal(h('2026-03-28'), 7);
   assert.equal(h('2026-10-24'), 9);
   assert.equal(h('2026-10-20'), 8);
+});
+
+test('strefa firmy nie zależy od strefy serwera', () => {
+  assert.equal(new Date(T.at('2026-07-01', '08:00')).toISOString(), '2026-07-01T06:00:00.000Z');
+  assert.equal(new Date(T.at('2026-12-01', '08:00')).toISOString(), '2026-12-01T07:00:00.000Z');
+  assert.equal(new Date(T.at('2026-10-25', '02:30')).toISOString(), '2026-10-25T00:30:00.000Z');
+  assert.equal(new Date(T.at('2026-10-25', '03:00')).toISOString(), '2026-10-25T02:00:00.000Z');
+  assert.equal(T.dateOf(Date.UTC(2026, 6, 1, 22, 30)), '2026-07-02');
+  assert.equal(T.timeOf(Date.UTC(2026, 6, 1, 22, 0)), '00:00');
 });
 
 test('blokada natychmiast kończy sesję i uniemożliwia logowanie', async t => {
