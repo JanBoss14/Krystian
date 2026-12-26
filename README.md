@@ -12,7 +12,11 @@ Otwórz http://localhost:3000. Loginy: `admin` (administrator) i `anna.kowalska`
 
 ## Wdrożenie w Cloudflare
 
-Najprościej: dwukrotne kliknięcie `WDROZ-Windows.bat` lub `WDROZ-Mac.command`, opis w `INSTRUKCJA.txt`. Poniżej to samo ręcznie.
+Bez instalowania czegokolwiek (potrzebne konto Cloudflare i GitHub, repozytorium musi być publiczne):
+
+[![Wdróż w Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/JanBoss14/Krystian)
+
+Z własnego komputera: dwukrotne kliknięcie `WDROZ-Windows.bat` lub `WDROZ-Mac.command`, opis w `INSTRUKCJA.txt`. Poniżej to samo ręcznie.
 
 Potrzebujesz konta Cloudflare i [Node.js](https://nodejs.org) 22.13 lub nowszego. W folderze projektu uruchom po kolei:
 

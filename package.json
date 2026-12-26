@@ -16,5 +16,12 @@
   },
   "devDependencies": {
     "wrangler": "^4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SETUP_CODE": {
+        "description": "Kod startowy: wymyśl długi, co najmniej 20 znaków. Podasz go raz, zakładając konto administratora."
+      }
+    }
   }
 }
