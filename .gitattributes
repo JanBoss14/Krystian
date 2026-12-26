@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+INSTRUKCJA.txt text eol=crlf
+*.woff2 binary

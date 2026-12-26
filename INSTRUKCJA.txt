@@ -1,0 +1,40 @@
+KARTA GODZIN: JAK URUCHOMIĆ NA SWOIM KONCIE CLOUDFLARE
+
+Całość jest darmowa. Instalację robi się raz, na komputerze.
+Nie przeciągaj plików do panelu Cloudflare, bo to nie zadziała.
+
+PRZED STARTEM
+1. Załóż darmowe konto na https://dash.cloudflare.com/sign-up
+   i potwierdź adres e-mail (link przyjdzie w wiadomości).
+2. Zainstaluj Node.js ze strony https://nodejs.org (wersja LTS).
+3. Rozpakuj cały plik ZIP do zwykłego folderu.
+   W Windows: prawy przycisk myszy, "Wyodrębnij wszystkie".
+
+URUCHOMIENIE
+4. Windows: kliknij dwukrotnie WDROZ-Windows.bat
+   Jeśli Windows ostrzeże o nieznanym pliku: "Więcej informacji",
+   potem "Uruchom mimo to".
+   Mac: kliknij WDROZ-Mac.command prawym przyciskiem i wybierz "Otwórz".
+   Jeśli Mac go zablokuje: Ustawienia systemowe, Prywatność
+   i ochrona, "Otwórz mimo to".
+5. Otworzy się przeglądarka. Zaloguj się na swoje konto Cloudflare
+   i kliknij "Allow".
+6. Jeśli pojawi się pytanie o adres workers.dev, wpisz y, a potem
+   krótką nazwę firmy bez spacji i polskich liter.
+7. Na końcu zobaczysz adres strony i kod startowy. Zapisz je.
+
+PIERWSZE LOGOWANIE
+8. Otwórz adres strony, wpisz kod startowy, nazwę firmy i swoje hasło.
+9. Od tej chwili logujesz się jako: admin
+10. W zakładce "Użytkownicy" dodaj pracowników. Każdy dostanie hasło
+    tymczasowe, które zmieni przy pierwszym logowaniu.
+
+WARTO WIEDZIEĆ
+- Hasła administratora nie da się przypomnieć e-mailem. Zapisz je
+  w bezpiecznym miejscu i dodaj drugiego administratora, który
+  w razie potrzeby nada Ci nowe hasło.
+- Raz w miesiącu pobierz zestawienie godzin (zakładka "Zespół").
+- Nie usuwaj aplikacji karta-godzin z panelu Cloudflare: razem z nią
+  znikną wszystkie dane.
+- Aktualizacja: rozpakuj nową paczkę i znów uruchom plik WDROZ.
+  Dane zostaną.
